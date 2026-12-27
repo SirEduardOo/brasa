@@ -4,6 +4,7 @@ mod ai;
 mod app;
 mod blocks;
 mod config;
+mod gpu;
 mod keys;
 mod layout;
 mod macos;
@@ -11,6 +12,7 @@ mod pane;
 mod procs;
 mod render;
 mod search;
+mod shape;
 mod view;
 
 use objc2_foundation::{NSUserDefaults, ns_string};

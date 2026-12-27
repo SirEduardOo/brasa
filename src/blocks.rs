@@ -46,13 +46,15 @@ impl Command {
 pub struct Log {
     /// Impide que la salida de un programa se haga pasar por el prompt.
     pub key: String,
+    /// Cambia con cada aviso; mientras no lo haga no hay prompts nuevos.
+    pub revision: u64,
     commands: VecDeque<Command>,
 }
 
 impl Log {
     pub fn new() -> Self {
         let key = format!("{:016x}", RandomState::new().build_hasher().finish());
-        Self { key, commands: VecDeque::new() }
+        Self { key, revision: 0, commands: VecDeque::new() }
     }
 
     /// Atiende un aviso del prompt. `false` si el texto no es para Brasa.
@@ -61,6 +63,7 @@ impl Log {
         if words.next() != Some(self.key.as_str()) {
             return false;
         }
+        self.revision += 1;
         let kind = words.next();
         let mut number = || words.next().and_then(|n| n.parse::<u64>().ok());
         let (Some(id), Some(value)) = (number(), number()) else { return true };
@@ -120,10 +123,11 @@ fn blank<T>(term: &Term<T>, line: Line) -> bool {
     (0..term.columns()).all(|c| matches!(row[Column(c)].c, ' ' | '\t'))
 }
 
-fn walk<T>(term: &Term<T>, key: &str, from: Line, to: Line) -> Vec<Block> {
+/// Agrupa las filas dadas, en orden, hasta `to`.
+fn walk<T>(term: &Term<T>, key: &str, rows: impl Iterator<Item = i32>, to: Line) -> Vec<Block> {
     let mut out: Vec<Block> = vec![];
     let mut header = None;
-    for line in (from.0..=to.0).map(Line) {
+    for line in rows.map(Line) {
         let found = mark(term, line, key);
         match found {
             // Una carpeta larga puede ocupar varias filas seguidas.
@@ -146,22 +150,62 @@ fn walk<T>(term: &Term<T>, key: &str, from: Line, to: Line) -> Vec<Block> {
     out
 }
 
+/// Dónde estaba la cabecera del primer bloque visible. Sin esto, con una salida
+/// larga habría que recorrer el historial entero en cada fotograma.
+#[derive(Clone, Copy)]
+pub struct Anchor {
+    /// Aviso y tamaño para los que vale: ambos pueden mover las filas.
+    valid: (u64, usize, usize),
+    /// `None`: no hay ninguna cabecera.
+    header: Option<(Line, u64)>,
+    /// Hasta esta fila no hay otra cabecera.
+    seen: Line,
+    /// No había ninguna otra más abajo, hasta el final.
+    last: bool,
+}
+
 /// Bloques en pantalla. El primero puede empezar más arriba.
-pub fn visible<T>(term: &Term<T>, key: &str) -> Vec<Block> {
-    let top = Line(-(term.grid().display_offset() as i32));
+pub fn visible<T>(term: &Term<T>, key: &str, revision: u64, anchor: &mut Option<Anchor>) -> Vec<Block> {
+    let offset = term.grid().display_offset();
+    let top = Line(-(offset as i32));
+    let first = term.topmost_line();
     let header = |l: Line| mark(term, l, key).filter(|m| m.0).map(|m| m.1);
-    let mut from = top;
-    while from > term.topmost_line() && header(from).is_none() {
-        from -= 1i32;
-    }
-    while from > term.topmost_line() && header(from).is_some() && header(from - 1i32) == header(from) {
-        from -= 1i32;
-    }
-    walk(term, key, from, top + term.screen_lines() - 1)
+    let climb = |from: Line, until: Line| (until.0..=from.0).rev().map(Line).find_map(|l| Some((l, header(l)?)));
+
+    let valid = (revision, term.columns(), term.screen_lines());
+    let known = anchor.filter(|a| a.valid == valid && header(top).is_none());
+    let found = match known {
+        Some(Anchor { header: None, last: true, .. }) => None,
+        Some(Anchor { header: Some((l, id)), seen, .. })
+            if l >= first && l <= top && header(l) == Some(id) =>
+        {
+            climb(top, seen.clamp(l, top) + 1i32).or(Some((l, id)))
+        },
+        // Llegó más texto y la cabecera subió.
+        Some(Anchor { header: Some((l, _)), last: true, .. }) => climb(l.min(top), first),
+        _ => climb(top, first),
+    };
+    // Si ocupa varias filas, empieza en la primera.
+    let found = found.map(|(mut l, id)| {
+        while l > first && header(l - 1i32) == Some(id) {
+            l -= 1i32;
+        }
+        (l, id)
+    });
+
+    let bottom: Line = top + term.screen_lines() - 1;
+    // Lo que hay entre la cabecera y la pantalla es salida: no hace falta mirarlo.
+    let start = found.map_or(top, |f| f.0);
+    let head = start.0..top.0.min(start.0 + 64);
+    let out = walk(term, key, head.chain(top.0..=bottom.0), bottom);
+    let last = offset == 0 && out.len() == found.is_some() as usize;
+    *anchor = Some(Anchor { valid, header: found, seen: top, last });
+    out
 }
 
 pub fn all<T>(term: &Term<T>, key: &str) -> Vec<Block> {
-    walk(term, key, term.topmost_line(), term.bottommost_line())
+    let (first, last) = (term.topmost_line(), term.bottommost_line());
+    walk(term, key, first.0..=last.0, last)
 }
 
 /// Primera fila de la salida: tras el comando, que puede ocupar varias.
@@ -273,11 +317,47 @@ mod tests {
         assert!(before.starts_with("fila 0") && before.ends_with("fila 11 con texto"));
         // Con la cabecera fuera de la vista, el bloque se sigue reconociendo.
         t.scroll_display(alacritty_terminal::grid::Scroll::Delta(4));
-        assert_eq!(visible(&t, KEY)[0].id, 1);
+        assert_eq!(visible(&t, KEY, 0, &mut None)[0].id, 1);
         t.resize(Size { cols: 9, lines: 5 });
         assert_eq!(output(&t, 1, 0), before);
         t.resize(Size { cols: 40, lines: 5 });
         assert_eq!(output(&t, 1, 0), before);
+    }
+
+    /// Con memoria o sin ella, el resultado tiene que ser siempre el mismo.
+    #[test]
+    fn anchor_never_changes_the_result() {
+        use alacritty_terminal::grid::Scroll;
+        let config = Config { scrolling_history: 60, ..Default::default() };
+        let mut t = Term::new(config, &Size { cols: 30, lines: 8 }, VoidListener);
+        let mut parser: Processor = Processor::new();
+        let (mut anchor, mut revision, mut seed) = (None, 0, 7u32);
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let mut id = 1;
+        parser.advance(&mut t, prompt(id, "").as_bytes());
+        for step in 0..10_000 {
+            match random(12) {
+                0 => {
+                    // El comando termina: aviso y prompt nuevo.
+                    revision += 1;
+                    id += 1;
+                    parser.advance(&mut t, format!("\r\n{}", prompt(id, "x")).as_bytes());
+                },
+                1..=4 => {
+                    let rows = "salida\r\n".repeat(random(if step % 9 == 0 { 90 } else { 7 }) as usize);
+                    parser.advance(&mut t, format!("\r\n{rows}").as_bytes());
+                },
+                5 => t.resize(Size { cols: 4 + random(30) as usize, lines: 3 + random(9) as usize }),
+                6 => t.scroll_display(Scroll::Bottom),
+                7 => parser.advance(&mut t, b"\x1b[H\x1b[2J\x1b[3J"),
+                _ => t.scroll_display(Scroll::Delta(random(25) as i32 - 12)),
+            }
+            let quick = visible(&t, KEY, revision, &mut anchor);
+            assert_eq!(quick, visible(&t, KEY, revision, &mut None), "paso {step}");
+        }
     }
 
     #[test]

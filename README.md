@@ -73,7 +73,9 @@ varias líneas solo se pueden copiar.
 |---|---|
 | `src/app.rs` | Ventana, pestañas, atajos y ratón |
 | `src/pane.rs` | Shell, PTY y estado de cada panel |
-| `src/render.rs`, `src/shader.wgsl` | Dibujado en GPU y atlas de glifos |
+| `src/render.rs` | Letras, formas y atlas de glifos |
+| `src/shape.rs` | Letras de otras escrituras y acentos sueltos, con CoreText |
+| `src/gpu.rs`, `src/shader.metal` | Dibujado directo con Metal |
 | `src/blocks.rs`, `assets/zshenv.zsh` | Bloques por comando y prompt de zsh |
 | `src/view.rs` | Qué se pinta: paneles, cursor y asistente |
 | `src/layout.rs` | Árbol de paneles divididos |

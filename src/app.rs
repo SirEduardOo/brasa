@@ -35,6 +35,9 @@ const BAR: f32 = 42.0;
 /// Espacio de los botones de cerrar, minimizar y ampliar.
 const TRAFFIC_LIGHTS: f32 = 88.0;
 const MAX_EXPLAIN: usize = 12_000;
+/// Tiempo mínimo entre dos fotogramas causados por la salida de un programa. El
+/// primero tras una pausa, como el eco de una tecla, se dibuja al momento.
+const OUTPUT_FRAME: Duration = Duration::from_millis(15);
 /// Cuánto se muestra «Copiado» en el botón.
 const COPIED: Duration = Duration::from_millis(1500);
 
@@ -113,6 +116,7 @@ pub struct App {
     /// Bloque recién copiado, para confirmarlo en su botón.
     copied: Option<(BlockId, Instant)>,
     icon: CursorIcon,
+    last_draw: Instant,
 }
 
 impl App {
@@ -144,6 +148,7 @@ impl App {
             selected: None,
             copied: None,
             icon: CursorIcon::Default,
+            last_draw: Instant::now(),
         }
     }
 
@@ -489,7 +494,9 @@ impl App {
             return vec![];
         }
         let log = p.log();
-        let list = blocks::visible(&term, &log.key);
+        let mut anchor = p.anchor.get();
+        let list = blocks::visible(&term, &log.key, log.revision, &mut anchor);
+        p.anchor.set(anchor);
         let offset = term.grid().display_offset() as i32;
         let now = Instant::now();
         let last_failed = log.last_failed();
@@ -1071,10 +1078,18 @@ impl App {
         let visible = self.tabs.get(self.current).is_some_and(|t| t.root.contains(id));
         let Some(p) = self.panes.get_mut(&id) else { return };
         match event {
-            Event::Wakeup if visible => self.redraw(),
-            Event::Wakeup => p.begin_frame(),
+            Event::Wakeup if visible => {
+                let next = self.last_draw + OUTPUT_FRAME;
+                if next <= Instant::now() {
+                    self.redraw();
+                } else {
+                    self.drawn.tick = Some(self.drawn.tick.map_or(next, |t| t.min(next)));
+                }
+            },
+            // Un panel oculto no avisa más hasta que se vuelva a dibujar.
+            Event::Wakeup => {},
             Event::Title(t) => {
-                p.title = t;
+                p.title = macos::compose(&t);
                 self.redraw();
             },
             Event::ResetTitle => {
@@ -1106,6 +1121,7 @@ impl App {
             return;
         }
         let Some(mut r) = self.renderer.take() else { return };
+        self.last_draw = Instant::now();
         self.compose(&mut r);
         if let Some(w) = &self.window {
             macos::center_buttons(w, BAR);
@@ -1120,7 +1136,7 @@ impl App {
     fn compose(&mut self, r: &mut Renderer) {
         let scale = self.scale();
         r.begin();
-        self.draw_bar(r, scale);
+        let mut drawn = Drawn { tick: self.draw_bar(r, scale), ..Default::default() };
         let Some(tab) = self.tabs.get(self.current) else { return };
 
         let bar = (BAR * scale).round();
@@ -1129,7 +1145,6 @@ impl App {
         let mut slots = vec![];
         tab.root.rects(area, scale.round(), &mut slots);
         let theme = &self.cfg.theme;
-        let mut drawn = Drawn::default();
         if slots.len() > 1 {
             // El color asoma por los huecos entre paneles.
             r.rect(area, view::hairline(theme), 1.0, 0.0);
@@ -1172,7 +1187,8 @@ impl App {
         self.drawn = drawn;
     }
 
-    fn draw_bar(&mut self, r: &mut Renderer, scale: f32) {
+    /// Devuelve cuándo hay que volver a comprobar los títulos, si hace falta.
+    fn draw_bar(&mut self, r: &mut Renderer, scale: f32) -> Option<Instant> {
         let theme = &self.cfg.theme;
         let (fg, bg) = (theme.foreground.0, theme.background.0);
         let dim = view::secondary(theme);
@@ -1200,10 +1216,19 @@ impl App {
         let room = (right - 16.0 * scale - new_w - left).max(1.0);
         let n = self.tabs.len().max(1) as f32;
         let share = (room / n - gap).max(1.0);
+        let mut refresh = None;
         let titles: Vec<_> = self
             .tabs
             .iter()
-            .map(|t| self.panes.get(&t.focus).map(tab_title).unwrap_or_default())
+            .map(|t| {
+                let Some(p) = self.panes.get(&t.focus) else { return String::new() };
+                if !p.title.trim().is_empty() {
+                    return p.title.trim().to_string();
+                }
+                let (name, again) = p.folder();
+                refresh = refresh.into_iter().chain(again).min();
+                name
+            })
             .collect();
         let natural: Vec<_> = titles
             .iter()
@@ -1234,6 +1259,7 @@ impl App {
         r.rect(Rect { x: cx - arm, y: cy, w: arm * 2.0, h: t }, dim, 1.0, 0.0);
         r.rect(Rect { x: cx - (t / 2.0).round(), y: cy + (t / 2.0).round() - arm, w: t, h: arm * 2.0 }, dim, 1.0, 0.0);
         self.new_button = Rect { x, y: 0.0, w: new_w, h: bar };
+        refresh
     }
 
     fn create_window(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -1259,10 +1285,11 @@ impl App {
         self.apply_theme();
         self.apply_option_key();
 
+        let opaque = self.cfg.opacity >= 1.0;
         let mut font_error = None;
-        let renderer = Renderer::new(window.clone(), &self.cfg.font, self.cfg.font_size, self.cfg.line_height).or_else(|e| {
+        let renderer = Renderer::new(window.clone(), &self.cfg.font, self.cfg.font_size, self.cfg.line_height, opaque).or_else(|e| {
             font_error = Some(e);
-            Renderer::new(window, "Menlo", self.cfg.font_size, self.cfg.line_height)
+            Renderer::new(window, "Menlo", self.cfg.font_size, self.cfg.line_height, opaque)
         })?;
         self.renderer = Some(renderer);
         self.new_tab();
@@ -1329,6 +1356,9 @@ impl ApplicationHandler<UserEvent> for App {
             },
             WindowEvent::Occluded(hidden) => {
                 self.occluded = hidden;
+                if let Some(r) = &mut self.renderer {
+                    r.invalidate();
+                }
                 self.redraw();
             },
             WindowEvent::Focused(active) => {
@@ -1385,18 +1415,6 @@ fn window_theme(a: Appearance) -> Option<SystemTheme> {
         Appearance::Auto => None,
         Appearance::Light => Some(SystemTheme::Light),
         Appearance::Dark => Some(SystemTheme::Dark),
-    }
-}
-
-/// Título del programa o, si no lo define, la carpeta actual.
-fn tab_title(p: &Pane) -> String {
-    if !p.title.trim().is_empty() {
-        return p.title.trim().to_string();
-    }
-    match p.cwd() {
-        Some(d) if std::env::var_os("HOME").is_some_and(|h| d.as_os_str() == h) => "~".into(),
-        Some(d) => d.file_name().map_or("/".into(), |n| n.to_string_lossy().into_owned()),
-        None => "Terminal".into(),
     }
 }
 

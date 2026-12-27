@@ -1,12 +1,14 @@
 //! Un panel: la shell, su PTY y el estado de la terminal.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -18,9 +20,10 @@ use alacritty_terminal::tty::{self, Options, Shell};
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::UserEvent;
-use crate::blocks::Log;
+use crate::blocks::{Anchor, Log};
 use crate::config::Config;
 use crate::layout::{PaneId, Rect};
+use crate::macos;
 use crate::procs::{self, Session};
 
 #[derive(Clone)]
@@ -80,7 +83,13 @@ pub struct Pane {
     tx: EventLoopSender,
     master: File,
     log: Arc<Mutex<Log>>,
+    /// Último resultado de `blocks::visible`.
+    pub anchor: Cell<Option<Anchor>>,
+    folder: RefCell<Option<(Instant, String)>>,
 }
+
+/// Cada cuánto se vuelve a preguntar al sistema por la carpeta actual.
+const FOLDER_AGE: Duration = Duration::from_millis(300);
 
 /// Variables para que zsh cargue el prompt de Brasa (ver `assets/zshenv.zsh`).
 fn zsh_env(shell: Option<&str>, key: &str) -> HashMap<String, String> {
@@ -102,6 +111,13 @@ fn zsh_env(shell: Option<&str>, key: &str) -> HashMap<String, String> {
     ])
 }
 
+fn folder_name(d: &Path) -> String {
+    if std::env::var_os("HOME").is_some_and(|h| d.as_os_str() == h) {
+        return "~".into();
+    }
+    d.file_name().map_or("/".into(), |n| macos::compose(&n.to_string_lossy()))
+}
+
 impl Pane {
     pub fn new(
         id: PaneId,
@@ -112,9 +128,11 @@ impl Pane {
         proxy: EventLoopProxy<UserEvent>,
     ) -> std::io::Result<Self> {
         let log = Log::new();
+        let cwd = cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let folder = cwd.as_deref().map(|d| (Instant::now(), folder_name(d)));
         let options = Options {
             shell: cfg.shell.clone().map(|s| Shell::new(s, vec!["-l".into()])),
-            working_directory: cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
+            working_directory: cwd,
             drain_on_exit: true,
             env: if cfg.prompt { zsh_env(cfg.shell.as_deref(), &log.key) } else { HashMap::new() },
         };
@@ -144,6 +162,8 @@ impl Pane {
             tx,
             master,
             log,
+            anchor: Cell::new(None),
+            folder: RefCell::new(folder),
         })
     }
 
@@ -201,6 +221,25 @@ impl Pane {
     pub fn grid_point(&self, x: f32, y: f32) -> (Point, Side) {
         let (p, side) = self.cell_at(x, y);
         (viewport_to_point(self.term.lock().grid().display_offset(), p), side)
+    }
+
+    /// Nombre de la carpeta actual y, si es un dato reciente pero no de ahora,
+    /// cuándo conviene comprobarlo.
+    pub fn folder(&self) -> (String, Option<Instant>) {
+        let mut folder = self.folder.borrow_mut();
+        if let Some((at, name)) = folder.as_ref().filter(|(at, _)| at.elapsed() < FOLDER_AGE) {
+            return (name.clone(), Some(*at + FOLDER_AGE));
+        }
+        let cwd = self.cwd();
+        let gone = cwd.is_none();
+        let name = match cwd {
+            Some(d) => folder_name(&d),
+            // El programa acaba de empezar o de terminar: vale el nombre anterior.
+            None => folder.take().map_or("Terminal".into(), |(_, name)| name),
+        };
+        let now = Instant::now();
+        *folder = Some((now, String::clone(&name)));
+        (name, gone.then_some(now + FOLDER_AGE))
     }
 
     /// Carpeta del proceso en primer plano, para abrir ahí los paneles nuevos.

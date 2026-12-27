@@ -1,6 +1,7 @@
 //! Qué se dibuja: paneles, pestañas y asistente.
 
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::Match;
@@ -93,67 +94,106 @@ pub fn pane(r: &mut Renderer, p: &Pane, s: &PaneStyle) {
     let block = shape == CursorShape::Block && s.focused && s.active;
     let cursor_color = resolve(theme, colors, Color::Named(NamedColor::Cursor));
 
-    // Primero los fondos, uniendo celdas contiguas; los glifos van encima.
+    // Los fondos se unen por celdas contiguas y quedan debajo del texto.
+    let grid = term.grid();
+    let default = Color::Named(NamedColor::Background);
+    let marked = content.selection.is_some() || !s.matches.is_empty();
+    let lines = Flags::ALL_UNDERLINES | Flags::STRIKEOUT;
     let mut run: Option<(Rect, Rgb)> = None;
     let mut next_match = 0;
-    let mut cells = Vec::with_capacity(p.size.cols * p.size.lines / 2);
-    for cell in content.display_iter {
-        let Some(v) = point_to_viewport(offset, cell.point).filter(|v| v.line < p.size.lines)
-        else {
-            continue;
-        };
-        let flags = cell.flags;
-        let mut fg = resolve(theme, colors, cell.fg);
-        let mut bg = resolve(theme, colors, cell.bg);
-        if flags.contains(Flags::INVERSE) {
-            (fg, bg) = (bg, fg);
-        }
-        if flags.contains(Flags::DIM) {
-            fg = mix(fg, bg, 0.35);
-        }
-        if content.selection.is_some_and(|sel| sel.contains(cell.point)) {
-            bg = theme.selection.0;
-        }
-        while s.matches.get(next_match).is_some_and(|m| *m.end() < cell.point) {
-            next_match += 1;
-        }
-        if let Some(m) = s.matches.get(next_match).filter(|m| m.contains(&cell.point)) {
-            // La coincidencia actual es la que está seleccionada.
-            let current = content.selection.is_some_and(|sel| sel.start == *m.start());
-            let base = theme.background.0;
-            (fg, bg) = if current {
-                (base, theme.accent.0)
-            } else {
-                (theme.foreground.0, mix(base, theme.accent.0, 0.35))
-            };
-        }
-        let (x, y) = at(v.line, v.column.0);
-        if bg != default_bg {
-            match &mut run {
-                Some((rect, c)) if *c == bg && rect.y == y && rect.x + rect.w == x => rect.w += m.w,
-                _ => {
-                    if let Some((rect, c)) = run.replace((Rect { x, y, w: m.w, h: m.h }, bg)) {
-                        r.rect(rect, c, 1.0, 0.0);
-                    }
-                },
+    // Casi todas las celdas repiten el color de la anterior.
+    let mut last = (default, default_bg);
+    r.text_layer();
+    for line in 0..p.size.lines.min(grid.screen_lines()) {
+        let row = Line(line as i32 - offset as i32);
+        for (col, cell) in grid[row][..].iter().take(p.size.cols).enumerate() {
+            let flags = cell.flags;
+            let blank = matches!(cell.c, ' ' | '\t');
+            if blank && !marked && cell.bg == default && (flags - Flags::WRAPLINE).is_empty() {
+                continue;
             }
-        }
-        if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-            continue;
-        }
-        if block && cursor_at == Some(v) {
-            fg = default_bg;
-        }
-        let lines = Flags::ALL_UNDERLINES | Flags::STRIKEOUT;
-        let visible = cell.c != ' ' && cell.c != '\t' && !flags.contains(Flags::HIDDEN);
-        if visible || flags.intersects(lines) {
-            let ul = cell.underline_color().map_or(fg, |c| resolve(theme, colors, c));
-            cells.push((x, y, visible.then_some(cell.c), fg, ul, flags, cell.zerowidth()));
+            if cell.fg != last.0 {
+                last = (cell.fg, resolve(theme, colors, cell.fg));
+            }
+            let mut fg = last.1;
+            let mut bg = if cell.bg == default { default_bg } else { resolve(theme, colors, cell.bg) };
+            if flags.contains(Flags::INVERSE) {
+                (fg, bg) = (bg, fg);
+            }
+            if flags.contains(Flags::DIM) {
+                fg = mix(fg, bg, 0.35);
+            }
+            if marked {
+                let point = Point::new(row, Column(col));
+                if content.selection.is_some_and(|sel| sel.contains(point)) {
+                    bg = theme.selection.0;
+                }
+                while s.matches.get(next_match).is_some_and(|m| *m.end() < point) {
+                    next_match += 1;
+                }
+                if let Some(m) = s.matches.get(next_match).filter(|m| m.contains(&point)) {
+                    // La coincidencia actual es la que está seleccionada.
+                    let current = content.selection.is_some_and(|sel| sel.start == *m.start());
+                    let base = theme.background.0;
+                    (fg, bg) = if current {
+                        (base, theme.accent.0)
+                    } else {
+                        (theme.foreground.0, mix(base, theme.accent.0, 0.35))
+                    };
+                }
+            }
+            let (x, y) = at(line, col);
+            if bg != default_bg {
+                match &mut run {
+                    Some((rect, c)) if *c == bg && rect.y == y && rect.x + rect.w == x => rect.w += m.w,
+                    _ => {
+                        if let Some((rect, c)) = run.replace((Rect { x, y, w: m.w, h: m.h }, bg)) {
+                            r.under(rect, c);
+                        }
+                    },
+                }
+            }
+            if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            if block && cursor_at == Some(Point::new(line, Column(col))) {
+                fg = default_bg;
+            }
+            if !blank && !flags.contains(Flags::HIDDEN) {
+                let face = match (flags.contains(Flags::BOLD), flags.contains(Flags::ITALIC)) {
+                    (true, true) => Face::BoldItalic,
+                    (true, false) => Face::Bold,
+                    (false, true) => Face::Italic,
+                    _ => Face::Regular,
+                };
+                // Los selectores de variación y las uniones invisibles no se dibujan.
+                let mark = |z: &char| {
+                    z.width() == Some(0) && !matches!(z, '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}')
+                };
+                match cell.zerowidth() {
+                    Some(z) if z.iter().any(mark) => {
+                        let marks: Vec<char> = z.iter().copied().filter(mark).collect();
+                        r.cluster(cell.c, &marks, face, x, y, fg);
+                    },
+                    _ => r.glyph(cell.c, face, x, y, fg, 1.0),
+                }
+            }
+            if flags.intersects(lines) {
+                let w = if flags.contains(Flags::WIDE_CHAR) { m.w * 2.0 } else { m.w };
+                if flags.intersects(Flags::ALL_UNDERLINES) {
+                    let ul = cell.underline_color().map_or(fg, |c| resolve(theme, colors, c));
+                    r.rect(Rect { x, y: y + m.underline, w, h: m.line }, ul, 1.0, 0.0);
+                }
+                if flags.contains(Flags::STRIKEOUT) {
+                    r.rect(Rect { x, y: y + m.strikeout, w, h: m.line }, fg, 1.0, 0.0);
+                }
+            }
         }
     }
     if let Some((rect, c)) = run {
-        r.rect(rect, c, 1.0, 0.0);
+        r.under(rect, c);
     }
+    r.end_text_layer();
 
     if let Some(c) = cursor_at {
         let (x, y) = at(c.line, c.column.0);
@@ -175,30 +215,7 @@ pub fn pane(r: &mut Renderer, p: &Pane, s: &PaneStyle) {
         }
     }
 
-    for (x, y, ch, fg, ul, flags, zero) in cells {
-        let face = match (flags.contains(Flags::BOLD), flags.contains(Flags::ITALIC)) {
-            (true, true) => Face::BoldItalic,
-            (true, false) => Face::Bold,
-            (false, true) => Face::Italic,
-            _ => Face::Regular,
-        };
-        if let Some(ch) = ch {
-            r.glyph(ch, face, x, y, fg, 1.0);
-            // Los selectores de variación no tienen glifo propio.
-            for &z in zero.into_iter().flatten().filter(|z| z.width() == Some(0)) {
-                if !matches!(z, '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}') {
-                    r.glyph(z, face, x, y, fg, 1.0);
-                }
-            }
-        }
-        let w = if flags.contains(Flags::WIDE_CHAR) { m.w * 2.0 } else { m.w };
-        if flags.intersects(Flags::ALL_UNDERLINES) {
-            r.rect(Rect { x, y: y + m.underline, w, h: m.line }, ul, 1.0, 0.0);
-        }
-        if flags.contains(Flags::STRIKEOUT) {
-            r.rect(Rect { x, y: y + m.strikeout, w, h: m.line }, fg, 1.0, 0.0);
-        }
-    }
+    r.put_text_layer();
 
     // Tecla muerta o método de entrada a medio componer.
     if s.focused && !s.preedit.is_empty()

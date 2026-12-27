@@ -1,10 +1,10 @@
 //! Dibujado en GPU: una única lista de rectángulos y glifos en orden de pintado.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use alacritty_terminal::vte::ansi::Rgb;
-use bytemuck::{Pod, Zeroable};
 use crossfont::{
     BitmapBuffer, Error as FontError, FontDesc, FontKey, GlyphKey, Rasterize, Rasterizer,
     Size as FontSize, Slant, Style, Weight,
@@ -12,19 +12,9 @@ use crossfont::{
 use core_text::font::CTFont;
 use winit::window::Window;
 
+use crate::gpu::{self, ATLAS, Gpu, Inst};
 use crate::layout::Rect;
-
-const ATLAS: u32 = 1024;
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Inst {
-    pos: [f32; 2],
-    size: [f32; 2],
-    uv: [f32; 2],
-    color: [u8; 4],
-    kind: u32,
-}
+use crate::shape;
 
 #[derive(Clone, Copy)]
 struct Glyph {
@@ -68,147 +58,111 @@ struct Fonts {
     /// Para medir el texto de interfaz, que no es de ancho fijo.
     ui: [CTFont; 3],
     scale: f32,
-    advances: HashMap<(char, Face), f32>,
+    advances: Table<f32>,
+    family: String,
+    /// Las mismas fuentes para `shape`; se cargan la primera vez que hacen falta.
+    shaped: [Option<CTFont>; FACES],
+}
+
+/// Datos por carácter y variante. Los ASCII, casi todo lo que se dibuja, van en
+/// una tabla directa; el resto, en un mapa.
+struct Table<T> {
+    ascii: Vec<Option<T>>,
+    other: HashMap<u32, T, BuildHasherDefault<CharHasher>>,
+}
+
+impl<T: Copy> Table<T> {
+    fn new() -> Self {
+        Self { ascii: vec![None; 128 * FACES], other: HashMap::default() }
+    }
+
+    fn slot(ch: char, face: Face) -> u32 {
+        ch as u32 * FACES as u32 + face as u32
+    }
+
+    #[inline]
+    fn get(&self, ch: char, face: Face) -> Option<T> {
+        let i = Self::slot(ch, face);
+        match self.ascii.get(i as usize) {
+            Some(v) => *v,
+            None => self.other.get(&i).copied(),
+        }
+    }
+
+    fn insert(&mut self, ch: char, face: Face, value: T) {
+        let i = Self::slot(ch, face);
+        match self.ascii.get_mut(i as usize) {
+            Some(v) => *v = Some(value),
+            None => {
+                self.other.insert(i, value);
+            },
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ascii.fill(None);
+        self.other.clear();
+    }
+}
+
+/// Las claves son números pequeños y propios: basta con repartir sus bits.
+#[derive(Default)]
+struct CharHasher(u64);
+
+impl Hasher for CharHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b.into());
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(26);
+    }
 }
 
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    bind: wgpu::BindGroup,
-    uniforms: wgpu::Buffer,
-    instances: wgpu::Buffer,
-    atlas: wgpu::Texture,
-    shelf: (u32, u32, u32),
+    gpu: Gpu,
+    size: (u32, u32),
+    /// Sitio libre en el atlas de máscaras y en el de color.
+    shelves: [(u32, u32, u32); 2],
     overflowed: bool,
-    glyphs: HashMap<(char, Face), Option<Glyph>>,
+    glyphs: Table<Option<Glyph>>,
+    /// Letras con marcas sueltas; la clave empieza por la variante.
+    clusters: HashMap<String, Option<Glyph>>,
+    key: String,
     fonts: Fonts,
     list: Vec<Inst>,
+    /// Texto de un panel, que se añade tras sus fondos (ver `text_layer`).
+    layer: Vec<Inst>,
+    /// Último fotograma mostrado, para no repetirlo si nada cambió.
+    shown: Vec<Inst>,
+    shown_clear: [f64; 4],
+    stale: bool,
     pub cell: Metrics,
 }
 
 impl Renderer {
-    pub fn new(window: Arc<Window>, font: &str, pt: f32, leading: f32) -> Result<Self, String> {
+    pub fn new(window: Arc<Window>, font: &str, pt: f32, leading: f32, opaque: bool) -> Result<Self, String> {
         let size = window.inner_size();
-        let scale = window.scale_factor() as f32;
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL;
-        let instance = wgpu::Instance::new(desc);
-        let surface = instance.create_surface(window).map_err(|e| e.to_string())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
-
-        let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .ok_or("La pantalla no es compatible")?;
-        let caps = surface.get_capabilities(&adapter);
-        // Mezcla en espacio gamma, como el resto de terminales.
-        config.format = wgpu::TextureFormat::Bgra8Unorm;
-        config.present_mode = wgpu::PresentMode::Fifo;
-        config.desired_maximum_frame_latency = 1;
-        if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
-            config.alpha_mode = wgpu::CompositeAlphaMode::PostMultiplied;
-        }
-        surface.configure(&device, &config);
-
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-        let attributes = wgpu::vertex_attr_array![
-            0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Unorm8x4, 4 => Uint32
-        ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<Inst>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &attributes,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let atlas = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(
-                        &atlas.create_view(&Default::default()),
-                    ),
-                },
-            ],
-        });
-        let instances = instance_buffer(&device, 4096);
-        let fonts = load_fonts(font, pt, leading, scale)?;
+        let fonts = load_fonts(font, pt, leading, window.scale_factor() as f32)?;
         let cell = fonts.metrics[0];
-
         Ok(Self {
-            surface,
-            device,
-            queue,
-            config,
-            pipeline,
-            bind,
-            uniforms,
-            instances,
-            atlas,
-            shelf: (0, 0, 0),
+            gpu: Gpu::new(window, opaque)?,
+            size: (size.width.max(1), size.height.max(1)),
+            shelves: [(0, 0, 0); 2],
             overflowed: false,
-            glyphs: HashMap::new(),
+            glyphs: Table::new(),
+            clusters: HashMap::new(),
+            key: String::new(),
             fonts,
             list: Vec::new(),
+            layer: Vec::new(),
+            shown: Vec::new(),
+            shown_clear: [0.0; 4],
+            stale: true,
             cell,
         })
     }
@@ -221,14 +175,38 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
-        if w > 0 && h > 0 && (w, h) != (self.config.width, self.config.height) {
-            (self.config.width, self.config.height) = (w, h);
-            self.surface.configure(&self.device, &self.config);
+        if w > 0 && h > 0 && (w, h) != self.size {
+            self.size = (w, h);
+            self.gpu.resize(w, h);
+            self.stale = true;
         }
     }
 
     pub fn size(&self) -> (f32, f32) {
-        (self.config.width as f32, self.config.height as f32)
+        (self.size.0 as f32, self.size.1 as f32)
+    }
+
+    /// Obliga a mostrar el próximo fotograma aunque sea igual al anterior.
+    pub fn invalidate(&mut self) {
+        self.stale = true;
+    }
+
+    /// Entre `text_layer` y `end_text_layer`, lo que se dibuja queda aparte y
+    /// `under` pinta debajo. Así basta recorrer una vez las celdas.
+    pub fn text_layer(&mut self) {
+        std::mem::swap(&mut self.list, &mut self.layer);
+    }
+
+    pub fn under(&mut self, r: Rect, color: Rgb) {
+        self.layer.push(shape(r, color, 1.0, 0.0));
+    }
+
+    pub fn end_text_layer(&mut self) {
+        std::mem::swap(&mut self.list, &mut self.layer);
+    }
+
+    pub fn put_text_layer(&mut self) {
+        self.list.append(&mut self.layer);
     }
 
     pub fn begin(&mut self) {
@@ -241,13 +219,7 @@ impl Renderer {
     }
 
     pub fn rect(&mut self, r: Rect, color: Rgb, alpha: f32, radius: f32) {
-        self.list.push(Inst {
-            pos: [r.x, r.y],
-            size: [r.w, r.h],
-            uv: [radius, 0.0],
-            color: rgba(color, alpha),
-            kind: 0,
-        });
+        self.list.push(shape(r, color, alpha, radius));
     }
 
     /// Sombra difusa alrededor de un rectángulo redondeado.
@@ -257,17 +229,45 @@ impl Renderer {
             size: [r.w + blur * 2.0, r.h + blur * 2.0],
             uv: [radius, blur],
             color: rgba(color, alpha),
-            kind: 4,
+            kind: gpu::SHADOW,
         });
     }
 
     /// Dibuja un carácter en la celda cuya esquina superior izquierda es (x, y).
     pub fn glyph(&mut self, ch: char, face: Face, x: f32, y: f32, color: Rgb, alpha: f32) {
-        let m = self.fonts.metrics[face as usize];
-        if (face as usize) < 4 && (self.block(ch, x, y, color, alpha) || self.lines(ch, x, y, color, alpha)) {
+        // Cuadros y bloques (U+2500–U+259F) de la terminal.
+        let drawn = matches!(ch, '\u{2500}'..='\u{259f}') && (face as usize) < 4;
+        if drawn && (self.block(ch, x, y, color, alpha) || self.lines(ch, x, y, color, alpha)) {
             return;
         }
-        let Some(g) = self.lookup(ch, face) else { return };
+        if let Some(g) = self.lookup(ch, face) {
+            self.push_glyph(g, face, x, y, color, alpha);
+        }
+    }
+
+    /// Letra seguida de marcas que se dibujan sobre ella, como los acentos sueltos.
+    pub fn cluster(&mut self, ch: char, marks: &[char], face: Face, x: f32, y: f32, color: Rgb) {
+        let mut key = std::mem::take(&mut self.key);
+        key.clear();
+        key.push((b'0' + face as u8) as char);
+        key.push(ch);
+        key.extend(marks);
+        let glyph = match self.clusters.get(&key) {
+            Some(g) => *g,
+            None => {
+                let g = self.shape(&key[1..], ch, face);
+                self.clusters.insert(key.clone(), g);
+                g
+            },
+        };
+        self.key = key;
+        if let Some(g) = glyph {
+            self.push_glyph(g, face, x, y, color, 1.0);
+        }
+    }
+
+    fn push_glyph(&mut self, g: Glyph, face: Face, x: f32, y: f32, color: Rgb, alpha: f32) {
+        let m = &self.fonts.metrics[face as usize];
         self.list.push(Inst {
             pos: [x + g.left, y + m.baseline - g.top],
             size: g.size,
@@ -283,16 +283,20 @@ impl Renderer {
 
     pub fn advance(&mut self, c: char, face: Face) -> f32 {
         use unicode_width::UnicodeWidthChar;
+        if let Some(w) = self.fonts.advances.get(c, face) {
+            return w;
+        }
         let cols = c.width().unwrap_or(0) as f32;
         let i = face as usize;
         if i < Face::Ui as usize {
             return cols * self.fonts.metrics[i].w;
         }
         let ui = &self.fonts.ui[i - Face::Ui as usize];
-        *self.fonts.advances.entry((c, face)).or_insert_with(|| {
-            // Se mide sin escalar: la letra del sistema se espacia según su tamaño.
-            advance(ui, c).unwrap_or(cols * ui.pt_size() as f32 * 0.6) * self.fonts.scale
-        })
+        // Se mide sin escalar: la letra del sistema se espacia según su tamaño.
+        let own = advance(ui, c);
+        let w = own.unwrap_or_else(|| shape::width(ui, c.encode_utf8(&mut [0; 4])) as f32) * self.fonts.scale;
+        self.fonts.advances.insert(c, face, w);
+        w
     }
 
     pub fn measure(&mut self, text: &str, face: Face) -> f32 {
@@ -335,7 +339,7 @@ impl Renderer {
                 // Qué esquina es y el grosor del trazo.
                 uv: [corner, t],
                 color: rgba(color, alpha),
-                kind: 3,
+                kind: gpu::CORNER,
             });
             return true;
         }
@@ -458,13 +462,18 @@ impl Renderer {
         if ch == ' ' || ch.is_control() {
             return None;
         }
-        if let Some(g) = self.glyphs.get(&(ch, face)) {
-            return *g;
+        if let Some(g) = self.glyphs.get(ch, face) {
+            return g;
         }
         let (font_key, size) = self.fonts.keys[face as usize];
         let key = GlyphKey { character: ch, font_key, size };
         let raster = match self.fonts.raster.get_glyph(key) {
-            Ok(g) | Err(FontError::MissingGlyph(g)) => g,
+            Ok(g) => g,
+            Err(FontError::MissingGlyph(_)) => {
+                let glyph = self.shape(ch.encode_utf8(&mut [0; 4]), ch, face);
+                self.glyphs.insert(ch, face, glyph);
+                return glyph;
+            },
             Err(_) => return None,
         };
         let (w, h) = (raster.width.max(0) as u32, raster.height.max(0) as u32);
@@ -472,10 +481,10 @@ impl Renderer {
             None
         } else {
             let (kind, pixels) = match raster.buffer {
-                BitmapBuffer::Rgb(b) => (1, b.as_chunks::<3>().0.iter().flat_map(|p| [255, 255, 255, p[1]]).collect()),
-                BitmapBuffer::Rgba(b) => (2, b),
+                BitmapBuffer::Rgb(b) => (gpu::MASK, b.as_chunks::<3>().0.iter().map(|p| p[1]).collect()),
+                BitmapBuffer::Rgba(b) => (gpu::IMAGE, b),
             };
-            let (u, v) = self.upload(w, h, &pixels);
+            let (u, v) = self.upload(kind, w, h, &pixels);
             Some(Glyph {
                 left: raster.left as f32,
                 top: raster.top as f32,
@@ -484,12 +493,44 @@ impl Renderer {
                 kind,
             })
         };
-        self.glyphs.insert((ch, face), glyph);
+        self.glyphs.insert(ch, face, glyph);
         glyph
     }
 
-    fn upload(&mut self, w: u32, h: u32, pixels: &[u8]) -> (u32, u32) {
-        let (mut x, mut y, mut row) = self.shelf;
+    /// Compone un texto con macOS y lo centra en las celdas que ocupa `ch`.
+    fn shape(&mut self, text: &str, ch: char, face: Face) -> Option<Glyph> {
+        use unicode_width::UnicodeWidthChar;
+        let i = face as usize;
+        if self.fonts.shaped[i].is_none() {
+            self.fonts.shaped[i] = self.fonts.shaped_font(face);
+        }
+        let mut font = self.fonts.shaped[i].clone()?;
+        let mut shift = 0.0;
+        if i < Face::Ui as usize {
+            let room = f64::from(ch.width().unwrap_or(1).max(1) as f32 * self.fonts.metrics[i].w);
+            let natural = shape::width(&font, text);
+            // Una letra más ancha que su sitio taparía a la siguiente.
+            let fit = if natural > room * 1.1 { room / natural } else { 1.0 };
+            if fit < 1.0 {
+                font = font.clone_with_font_size(font.pt_size() * fit);
+            }
+            shift = ((room - natural * fit) / 2.0).round().max(0.0) as f32;
+        }
+        let b = shape::draw(&font, text)?;
+        let kind = if b.color { gpu::IMAGE } else { gpu::MASK };
+        let (u, v) = self.upload(kind, b.width, b.height, &b.pixels);
+        Some(Glyph {
+            left: b.left as f32 + shift,
+            top: b.top as f32,
+            size: [b.width as f32, b.height as f32],
+            uv: [u as f32, v as f32],
+            kind,
+        })
+    }
+
+    fn upload(&mut self, kind: u32, w: u32, h: u32, pixels: &[u8]) -> (u32, u32) {
+        let shelf = (kind == gpu::IMAGE) as usize;
+        let (mut x, mut y, mut row) = self.shelves[shelf];
         if x + w > ATLAS {
             (x, y, row) = (0, y + row + 1, 0);
         }
@@ -498,91 +539,44 @@ impl Renderer {
             self.overflowed = true;
             (x, y, row) = (0, 0, 0);
         }
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        self.shelf = (x + w + 1, y, row.max(h));
+        self.gpu.upload(kind, [x, y], [w, h], pixels);
+        self.shelves[shelf] = (x + w + 1, y, row.max(h));
         (x, y)
     }
 
     fn clear_atlas(&mut self) {
+        self.gpu.finish();
         self.glyphs.clear();
-        self.shelf = (0, 0, 0);
+        self.clusters.clear();
+        self.shelves = [(0, 0, 0); 2];
+        self.stale = true;
     }
 
     pub fn present(&mut self, background: Rgb, opacity: f32) {
-        use wgpu::CurrentSurfaceTexture as Current;
-        let frame = match self.surface.get_current_texture() {
-            Current::Success(f) | Current::Suboptimal(f) => f,
-            Current::Outdated | Current::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                match self.surface.get_current_texture() {
-                    Current::Success(f) | Current::Suboptimal(f) => f,
-                    _ => return,
-                }
-            },
-            _ => return,
-        };
-        let needed = (self.list.len() * size_of::<Inst>()) as u64;
-        if needed > self.instances.size() {
-            self.instances = instance_buffer(&self.device, self.list.len().next_power_of_two());
+        let c = |v: u8| f64::from(v) / 255.0 * f64::from(opacity);
+        let clear = [c(background.r), c(background.g), c(background.b), f64::from(opacity)];
+        let (new, old): (&[u8], &[u8]) =
+            (bytemuck::cast_slice(&self.list), bytemuck::cast_slice(&self.shown));
+        let same = new == old;
+        if same && clear == self.shown_clear && !self.stale {
+            return;
         }
         let (w, h) = self.size();
-        self.queue.write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&[w, h, 0.0, 0.0]));
-        self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.list));
-
-        let view = frame.texture.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let c = |v: u8| v as f64 / 255.0 * opacity as f64;
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: c(background.r),
-                            g: c(background.g),
-                            b: c(background.b),
-                            a: opacity as f64,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            if !self.list.is_empty() {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind, &[]);
-                pass.set_vertex_buffer(0, self.instances.slice(..needed));
-                pass.draw(0..4, 0..self.list.len() as u32);
-            }
-        }
-        self.queue.submit([encoder.finish()]);
-        self.queue.present(frame);
+        let shown = objc2::rc::autoreleasepool(|_| self.gpu.draw(&self.list, [w, h], clear));
+        self.stale = !shown;
+        self.shown_clear = clear;
+        std::mem::swap(&mut self.list, &mut self.shown);
     }
 }
 
-fn instance_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: (count * size_of::<Inst>()) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
+fn shape(r: Rect, color: Rgb, alpha: f32, radius: f32) -> Inst {
+    Inst {
+        pos: [r.x, r.y],
+        size: [r.w, r.h],
+        uv: [radius, 0.0],
+        color: rgba(color, alpha),
+        kind: gpu::SHAPE,
+    }
 }
 
 fn rgba(c: Rgb, alpha: f32) -> [u8; 4] {
@@ -642,8 +636,25 @@ fn load_fonts(name: &str, pt: f32, leading: f32, scale: f32) -> Result<Fonts, St
         metrics: metrics.try_into().unwrap(),
         scale,
         ui: ui.try_into().map_err(|_| "Falta la letra del sistema")?,
-        advances: HashMap::new(),
+        advances: Table::new(),
+        family: family.into(),
+        shaped: Default::default(),
     })
+}
+
+impl Fonts {
+    fn shaped_font(&self, face: Face) -> Option<CTFont> {
+        let size = f64::from(self.keys[face as usize].1.as_pt());
+        let (bold, italic) = match face {
+            Face::Regular | Face::Code => (false, false),
+            Face::Bold => (true, false),
+            Face::Italic => (false, true),
+            Face::BoldItalic => (true, true),
+            Face::Ui | Face::Small => return system_font("Regular", size),
+            Face::Medium => return system_font("Medium", size),
+        };
+        shape::font(&self.family, bold, italic, size)
+    }
 }
 
 fn system_font(style: &str, size: f64) -> Option<CTFont> {

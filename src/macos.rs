@@ -3,6 +3,7 @@
 use objc2::encode::{Encode, Encoding};
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
+use objc2_foundation::NSString;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -30,6 +31,15 @@ unsafe impl Encode for Frame {
         "CGRect",
         &[Point::ENCODING, Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING])],
     );
+}
+
+/// Une cada letra con su acento si vienen separados, como en algunos nombres
+/// de archivo.
+pub fn compose(text: &str) -> String {
+    if text.is_ascii() {
+        return text.into();
+    }
+    NSString::from_str(text).precomposedStringWithCanonicalMapping().to_string()
 }
 
 /// Centra los botones de cerrar, minimizar y ampliar en una barra de `bar`
