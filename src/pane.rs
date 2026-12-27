@@ -1,10 +1,11 @@
 //! Un panel: la shell, su PTY y el estado de la terminal.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -17,6 +18,7 @@ use alacritty_terminal::tty::{self, Options, Shell};
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::UserEvent;
+use crate::blocks::Log;
 use crate::config::Config;
 use crate::layout::{PaneId, Rect};
 use crate::procs::{self, Session};
@@ -27,6 +29,7 @@ pub struct Listener {
     proxy: EventLoopProxy<UserEvent>,
     /// Evita inundar la interfaz: un solo aviso de contenido por fotograma.
     pending: Arc<AtomicBool>,
+    log: Arc<Mutex<Log>>,
 }
 
 impl EventListener for Listener {
@@ -34,8 +37,17 @@ impl EventListener for Listener {
         if matches!(event, Event::Wakeup) && self.pending.swap(true, Ordering::AcqRel) {
             return;
         }
+        if let Event::ClipboardStore(_, text) = &event
+            && lock(&self.log).notice(text)
+        {
+            return;
+        }
         let _ = self.proxy.send_event(UserEvent::Term(self.id, event));
     }
+}
+
+fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
+    log.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -67,6 +79,27 @@ pub struct Pane {
     pending: Arc<AtomicBool>,
     tx: EventLoopSender,
     master: File,
+    log: Arc<Mutex<Log>>,
+}
+
+/// Variables para que zsh cargue el prompt de Brasa (ver `assets/zshenv.zsh`).
+fn zsh_env(shell: Option<&str>, key: &str) -> HashMap<String, String> {
+    let default = std::env::var("SHELL").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = PathBuf::from(home).join("Library/Application Support/Brasa/zsh");
+    let write = || {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(".zshenv"), include_str!("../assets/zshenv.zsh"))
+    };
+    if !shell.unwrap_or(&default).ends_with("/zsh") || write().is_err() {
+        return HashMap::new();
+    }
+    let previous = std::env::var("ZDOTDIR").unwrap_or_default();
+    HashMap::from([
+        ("ZDOTDIR".into(), dir.to_string_lossy().into_owned()),
+        ("BRASA_ZDOTDIR".into(), previous),
+        ("BRASA_CLAVE".into(), key.into()),
+    ])
 }
 
 impl Pane {
@@ -78,17 +111,19 @@ impl Pane {
         cell: (f32, f32),
         proxy: EventLoopProxy<UserEvent>,
     ) -> std::io::Result<Self> {
+        let log = Log::new();
         let options = Options {
             shell: cfg.shell.clone().map(|s| Shell::new(s, vec!["-l".into()])),
             working_directory: cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
             drain_on_exit: true,
-            ..Default::default()
+            env: if cfg.prompt { zsh_env(cfg.shell.as_deref(), &log.key) } else { HashMap::new() },
         };
         let pty = tty::new(&options, window_size(size, cell), id)?;
         let master = pty.file().try_clone()?;
         let child = pty.child().id() as i32;
         let pending = Arc::new(AtomicBool::new(false));
-        let listener = Listener { id, proxy, pending: pending.clone() };
+        let log = Arc::new(Mutex::new(log));
+        let listener = Listener { id, proxy, pending: pending.clone(), log: log.clone() };
         let term_cfg = TermConfig { scrolling_history: cfg.scrollback, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(term_cfg, &size, listener.clone())));
         let io = EventLoop::new(term.clone(), listener, pty, true, false)?;
@@ -108,12 +143,18 @@ impl Pane {
             pending,
             tx,
             master,
+            log,
         })
     }
 
     /// Se llama antes de dibujar para volver a recibir avisos de contenido.
     pub fn begin_frame(&self) {
         self.pending.store(false, Ordering::Release);
+    }
+
+    /// Comandos lanzados. Si también hace falta `term`, se bloquea antes.
+    pub fn log(&self) -> MutexGuard<'_, Log> {
+        lock(&self.log)
     }
 
     pub fn send(&self, bytes: impl Into<Cow<'static, [u8]>>) {

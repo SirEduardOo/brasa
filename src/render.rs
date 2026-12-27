@@ -9,6 +9,7 @@ use crossfont::{
     BitmapBuffer, Error as FontError, FontDesc, FontKey, GlyphKey, Rasterize, Rasterizer,
     Size as FontSize, Slant, Style, Weight,
 };
+use core_text::font::CTFont;
 use winit::window::Window;
 
 use crate::layout::Rect;
@@ -34,15 +35,21 @@ struct Glyph {
     kind: u32,
 }
 
-/// Variante de fuente. `Ui` es más pequeña, para pestañas y paneles.
+/// Variante de fuente. Las cuatro primeras son las de la terminal; `Code` es la
+/// misma letra en los paneles y el resto es la letra del sistema.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Face {
     Regular,
     Bold,
     Italic,
     BoldItalic,
+    Code,
     Ui,
+    Medium,
+    Small,
 }
+
+const FACES: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
@@ -56,9 +63,12 @@ pub struct Metrics {
 
 struct Fonts {
     raster: Rasterizer,
-    keys: [FontKey; 5],
-    size: FontSize,
-    ui_size: FontSize,
+    keys: [(FontKey, FontSize); FACES],
+    metrics: [Metrics; FACES],
+    /// Para medir el texto de interfaz, que no es de ancho fijo.
+    ui: [CTFont; 3],
+    scale: f32,
+    advances: HashMap<(char, Face), f32>,
 }
 
 pub struct Renderer {
@@ -77,11 +87,10 @@ pub struct Renderer {
     fonts: Fonts,
     list: Vec<Inst>,
     pub cell: Metrics,
-    pub ui: Metrics,
 }
 
 impl Renderer {
-    pub fn new(window: Arc<Window>, font: &str, pt: f32) -> Result<Self, String> {
+    pub fn new(window: Arc<Window>, font: &str, pt: f32, leading: f32) -> Result<Self, String> {
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -182,7 +191,8 @@ impl Renderer {
             ],
         });
         let instances = instance_buffer(&device, 4096);
-        let (fonts, cell, ui) = load_fonts(font, pt, scale)?;
+        let fonts = load_fonts(font, pt, leading, scale)?;
+        let cell = fonts.metrics[0];
 
         Ok(Self {
             surface,
@@ -200,13 +210,12 @@ impl Renderer {
             fonts,
             list: Vec::new(),
             cell,
-            ui,
         })
     }
 
-    pub fn set_font(&mut self, font: &str, pt: f32, scale: f32) -> Result<(), String> {
-        let (fonts, cell, ui) = load_fonts(font, pt, scale)?;
-        (self.fonts, self.cell, self.ui) = (fonts, cell, ui);
+    pub fn set_font(&mut self, font: &str, pt: f32, leading: f32, scale: f32) -> Result<(), String> {
+        self.fonts = load_fonts(font, pt, leading, scale)?;
+        self.cell = self.fonts.metrics[0];
         self.clear_atlas();
         Ok(())
     }
@@ -241,10 +250,21 @@ impl Renderer {
         });
     }
 
+    /// Sombra difusa alrededor de un rectángulo redondeado.
+    pub fn shadow(&mut self, r: Rect, color: Rgb, alpha: f32, radius: f32, blur: f32) {
+        self.list.push(Inst {
+            pos: [r.x - blur, r.y - blur],
+            size: [r.w + blur * 2.0, r.h + blur * 2.0],
+            uv: [radius, blur],
+            color: rgba(color, alpha),
+            kind: 4,
+        });
+    }
+
     /// Dibuja un carácter en la celda cuya esquina superior izquierda es (x, y).
     pub fn glyph(&mut self, ch: char, face: Face, x: f32, y: f32, color: Rgb, alpha: f32) {
-        let m = if face == Face::Ui { self.ui } else { self.cell };
-        if face != Face::Ui && self.block(ch, x, y, color, alpha) {
+        let m = self.fonts.metrics[face as usize];
+        if (face as usize) < 4 && (self.block(ch, x, y, color, alpha) || self.lines(ch, x, y, color, alpha)) {
             return;
         }
         let Some(g) = self.lookup(ch, face) else { return };
@@ -257,25 +277,149 @@ impl Renderer {
         });
     }
 
-    /// Texto de interfaz; se recorta con «…» y devuelve el ancho usado.
-    pub fn label(&mut self, text: &str, x: f32, y: f32, max_w: f32, color: Rgb, alpha: f32) -> f32 {
+    pub fn line_height(&self, face: Face) -> f32 {
+        self.fonts.metrics[face as usize].h
+    }
+
+    pub fn advance(&mut self, c: char, face: Face) -> f32 {
         use unicode_width::UnicodeWidthChar;
-        let max = (max_w / self.ui.w) as usize;
-        let total: usize = text.chars().map(|c| c.width().unwrap_or(0)).sum();
-        let mut col = 0;
-        for c in text.chars() {
-            let w = c.width().unwrap_or(0);
-            if total > max && col + w + 1 > max {
-                if col < max {
-                    self.glyph('…', Face::Ui, x + col as f32 * self.ui.w, y, color, alpha);
-                    col += 1;
-                }
-                break;
-            }
-            self.glyph(c, Face::Ui, x + col as f32 * self.ui.w, y, color, alpha);
-            col += w;
+        let cols = c.width().unwrap_or(0) as f32;
+        let i = face as usize;
+        if i < Face::Ui as usize {
+            return cols * self.fonts.metrics[i].w;
         }
-        col as f32 * self.ui.w
+        let ui = &self.fonts.ui[i - Face::Ui as usize];
+        *self.fonts.advances.entry((c, face)).or_insert_with(|| {
+            // Se mide sin escalar: la letra del sistema se espacia según su tamaño.
+            advance(ui, c).unwrap_or(cols * ui.pt_size() as f32 * 0.6) * self.fonts.scale
+        })
+    }
+
+    pub fn measure(&mut self, text: &str, face: Face) -> f32 {
+        text.chars().map(|c| self.advance(c, face)).sum()
+    }
+
+    /// Texto de interfaz; se recorta con «…» y devuelve el ancho usado.
+    pub fn label(&mut self, text: &str, face: Face, x: f32, y: f32, max_w: f32, color: Rgb) -> f32 {
+        let fits = self.measure(text, face) <= max_w + 0.5;
+        let room = if fits { f32::MAX } else { max_w - self.advance('…', face) };
+        let mut used = 0.0;
+        for c in text.chars() {
+            let w = self.advance(c, face);
+            if used + w > room {
+                self.glyph('…', face, (x + used).round(), y, color, 1.0);
+                return used + self.advance('…', face);
+            }
+            self.glyph(c, face, (x + used).round(), y, color, 1.0);
+            used += w;
+        }
+        used
+    }
+
+    /// Líneas de cuadros dibujadas a mano: con interlineado, las de la fuente
+    /// quedarían cortadas entre una fila y la siguiente.
+    fn lines(&mut self, ch: char, x: f32, y: f32, color: Rgb, alpha: f32) -> bool {
+        let Metrics { w, h, line: t, .. } = self.cell;
+        let corner = match ch {
+            '╭' => 0.0,
+            '╮' => 1.0,
+            '╰' => 2.0,
+            '╯' => 3.0,
+            _ => -1.0,
+        };
+        let (cx, cy) = (((w - t) / 2.0).floor(), ((h - t) / 2.0).floor());
+        if corner >= 0.0 {
+            self.list.push(Inst {
+                pos: [x, y],
+                size: [w, h],
+                // Qué esquina es y el grosor del trazo.
+                uv: [corner, t],
+                color: rgba(color, alpha),
+                kind: 3,
+            });
+            return true;
+        }
+        // Grosor hacia arriba, derecha, abajo e izquierda.
+        let arms: [u8; 4] = match ch {
+            '─' => [0, 1, 0, 1],
+            '│' => [1, 0, 1, 0],
+            '┌' => [0, 1, 1, 0],
+            '┐' => [0, 0, 1, 1],
+            '└' => [1, 1, 0, 0],
+            '┘' => [1, 0, 0, 1],
+            '├' => [1, 1, 1, 0],
+            '┤' => [1, 0, 1, 1],
+            '┬' => [0, 1, 1, 1],
+            '┴' => [1, 1, 0, 1],
+            '┼' => [1, 1, 1, 1],
+            '╴' => [0, 0, 0, 1],
+            '╵' => [1, 0, 0, 0],
+            '╶' => [0, 1, 0, 0],
+            '╷' => [0, 0, 1, 0],
+            '━' => [0, 2, 0, 2],
+            '┃' => [2, 0, 2, 0],
+            '┏' => [0, 2, 2, 0],
+            '┓' => [0, 0, 2, 2],
+            '┗' => [2, 2, 0, 0],
+            '┛' => [2, 0, 0, 2],
+            '┣' => [2, 2, 2, 0],
+            '┫' => [2, 0, 2, 2],
+            '┳' => [0, 2, 2, 2],
+            '┻' => [2, 2, 0, 2],
+            '╋' => [2, 2, 2, 2],
+            '═' | '║' | '╔' | '╗' | '╚' | '╝' | '╠' | '╣' | '╦' | '╩' | '╬' => {
+                self.double(ch, x, y, color, alpha);
+                return true;
+            },
+            _ => return false,
+        };
+        let thick = arms.contains(&2);
+        let (d, o) = if thick { (t * 2.0, (t / 2.0).floor()) } else { (t, 0.0) };
+        let (cx, cy) = (cx - o, cy - o);
+        let [up, right, down, left] = arms.map(|a| a > 0);
+        if left || right {
+            let x0 = if left { 0.0 } else { cx };
+            let x1 = if right { w } else { cx + d };
+            self.rect(Rect { x: x + x0, y: y + cy, w: x1 - x0, h: d }, color, alpha, 0.0);
+        }
+        if up || down {
+            let y0 = if up { 0.0 } else { cy };
+            let y1 = if down { h } else { cy + d };
+            self.rect(Rect { x: x + cx, y: y + y0, w: d, h: y1 - y0 }, color, alpha, 0.0);
+        }
+        true
+    }
+
+    fn double(&mut self, ch: char, x: f32, y: f32, color: Rgb, alpha: f32) {
+        let Metrics { w, h, line: t, .. } = self.cell;
+        let (up, right, down, left) = (
+            "║╚╝╠╣╩╬".contains(ch),
+            "═╔╚╠╦╩╬".contains(ch),
+            "║╔╗╠╣╦╬".contains(ch),
+            "═╗╝╣╦╩╬".contains(ch),
+        );
+        // Dos trazos separados `t` a cada lado del centro.
+        let (xa, ya) = (((w - 3.0 * t) / 2.0).floor(), ((h - 3.0 * t) / 2.0).floor());
+        let (xb, yb) = (xa + 2.0 * t, ya + 2.0 * t);
+        let mut bar = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            self.rect(Rect { x: x + x0, y: y + y0, w: x1 - x0, h: y1 - y0 }, color, alpha, 0.0);
+        };
+        for (yy, open) in [(ya, up), (yb, down)] {
+            if left {
+                bar(0.0, yy, if open { xa + t } else if right { w } else { xb + t }, yy + t);
+            }
+            if right && !(left && !open) {
+                bar(if open { xb } else { xa }, yy, w, yy + t);
+            }
+        }
+        for (xx, open) in [(xa, left), (xb, right)] {
+            if up {
+                bar(xx, 0.0, xx + t, if open { ya + t } else if down { h } else { yb + t });
+            }
+            if down && !(up && !open) {
+                bar(xx, if open { yb } else { ya }, xx + t, h);
+            }
+        }
     }
 
     /// Bloques U+2580–U+259F dibujados a mano para que encajen sin costuras.
@@ -317,8 +461,8 @@ impl Renderer {
         if let Some(g) = self.glyphs.get(&(ch, face)) {
             return *g;
         }
-        let size = if face == Face::Ui { self.fonts.ui_size } else { self.fonts.size };
-        let key = GlyphKey { character: ch, font_key: self.fonts.keys[face as usize], size };
+        let (font_key, size) = self.fonts.keys[face as usize];
+        let key = GlyphKey { character: ch, font_key, size };
         let raster = match self.fonts.raster.get_glyph(key) {
             Ok(g) | Err(FontError::MissingGlyph(g)) => g,
             Err(_) => return None,
@@ -445,11 +589,15 @@ fn rgba(c: Rgb, alpha: f32) -> [u8; 4] {
     [c.r, c.g, c.b, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8]
 }
 
-fn load_fonts(name: &str, pt: f32, scale: f32) -> Result<(Fonts, Metrics, Metrics), String> {
+const SYSTEM: &str = ".AppleSystemUIFont";
+const SYSTEM_MONO: &str = ".AppleSystemUIFontMonospaced";
+
+fn load_fonts(name: &str, pt: f32, leading: f32, scale: f32) -> Result<Fonts, String> {
     let mut raster = Rasterizer::new().map_err(|e| e.to_string())?;
+    // macOS trae SF Mono, pero solo la ofrece con este nombre interno.
+    let family = if name == "SF Mono" { SYSTEM_MONO } else { name };
     let size = FontSize::new(pt * scale);
-    let ui_size = FontSize::new(12.0 * scale);
-    let desc = |slant, weight| FontDesc::new(name, Style::Description { slant, weight });
+    let desc = |slant, weight| FontDesc::new(family, Style::Description { slant, weight });
     let regular = raster
         .load_font(&desc(Slant::Normal, Weight::Normal), size)
         .map_err(|_| format!("No encuentro la fuente «{name}»"))?;
@@ -457,26 +605,61 @@ fn load_fonts(name: &str, pt: f32, scale: f32) -> Result<(Fonts, Metrics, Metric
     let bold = variant(Slant::Normal, Weight::Bold);
     let italic = variant(Slant::Italic, Weight::Normal);
     let bold_italic = variant(Slant::Italic, Weight::Bold);
-    let ui = raster
-        .load_font(&desc(Slant::Normal, Weight::Normal), ui_size)
-        .map_err(|e| e.to_string())?;
 
-    let metrics = |key, size| -> Result<Metrics, String> {
+    let code_size = FontSize::new(13.0 * scale);
+    let code = raster
+        .load_font(&desc(Slant::Normal, Weight::Normal), code_size)
+        .map_err(|e| e.to_string())?;
+    let mut keys = vec![(regular, size), (bold, size), (italic, size), (bold_italic, size), (code, code_size)];
+    let mut ui = vec![];
+    for (style, pt) in [("Regular", 13.0f32), ("Medium", 13.0), ("Regular", 11.0)] {
+        let size = FontSize::new(pt * scale);
+        let desc = FontDesc::new(SYSTEM, Style::Specific(style.into()));
+        keys.push((raster.load_font(&desc, size).map_err(|e| e.to_string())?, size));
+        ui.push(system_font(style, f64::from(pt)).ok_or("Falta la letra del sistema")?);
+    }
+
+    let mut metrics = vec![];
+    for (i, &(key, size)) in keys.iter().enumerate() {
         let m = raster.metrics(key, size).map_err(|e| e.to_string())?;
-        let h = (m.line_height as f32).ceil().max(1.0);
-        let baseline = (h + m.descent).round();
+        let natural = m.line_height as f32;
+        let h = (natural * if i < 4 { leading } else { 1.0 }).round().max(1.0);
+        // El interlineado se reparte por encima y por debajo de la letra.
+        let baseline = (natural + m.descent + (h - natural) / 2.0).round();
         let line = m.underline_thickness.round().max(1.0);
-        Ok(Metrics {
+        metrics.push(Metrics {
             w: (m.average_advance as f32).floor().max(1.0),
             h,
             baseline,
             line,
             underline: (baseline - m.underline_position).round().min(h - line),
             strikeout: (baseline - m.strikeout_position).round(),
-        })
-    };
-    let cell = metrics(regular, size)?;
-    let ui_metrics = metrics(ui, ui_size)?;
-    let keys = [regular, bold, italic, bold_italic, ui];
-    Ok((Fonts { raster, keys, size, ui_size }, cell, ui_metrics))
+        });
+    }
+    Ok(Fonts {
+        raster,
+        keys: keys.try_into().unwrap(),
+        metrics: metrics.try_into().unwrap(),
+        scale,
+        ui: ui.try_into().map_err(|_| "Falta la letra del sistema")?,
+        advances: HashMap::new(),
+    })
+}
+
+fn system_font(style: &str, size: f64) -> Option<CTFont> {
+    let all = core_text::font_collection::create_for_family(SYSTEM)?.get_descriptors()?;
+    let found = all.iter().find(|d| d.style_name() == style)?;
+    Some(core_text::font::new_from_descriptor(&found, size))
+}
+
+/// Ancho de un carácter, o `None` si la fuente no lo tiene.
+fn advance(font: &CTFont, c: char) -> Option<f32> {
+    let mut utf16 = [0u16; 2];
+    let n = c.encode_utf16(&mut utf16).len() as isize;
+    let mut glyphs = [0u16; 2];
+    // SAFETY: ambos búferes tienen sitio para los `n` elementos indicados.
+    unsafe {
+        font.get_glyphs_for_characters(utf16.as_ptr(), glyphs.as_mut_ptr(), n)
+            .then(|| font.get_advances_for_glyphs(0, glyphs.as_ptr(), std::ptr::null_mut(), 1) as f32)
+    }
 }

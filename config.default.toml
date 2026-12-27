@@ -1,30 +1,45 @@
 # Configuración de Brasa. Guarda y vuelve a la ventana: se aplica sola.
 # (scrollback, shell y opacity solo afectan a paneles o ventanas nuevos.)
+# Quita la almohadilla de una línea para cambiar ese valor.
 
-font = "Menlo"
-font_size = 13
-padding = 10
-opacity = 1.0          # 0.2 a 1.0
-scrollback = 5000      # líneas de historial por panel; más líneas = más memoria
-# shell = "/bin/zsh"   # por defecto, tu shell de inicio de sesión
+#appearance = "auto"      # "auto" sigue a tu Mac; también "light" o "dark"
+#font = "SF Mono"
+#font_size = 13
+#line_height = 1.25       # 1.0 a 2.0
+#padding = 16
+#cursor = "beam"          # "beam" o "block"
+#opacity = 1.0            # 0.2 a 1.0
+#scrollback = 5000        # líneas de historial por panel; más líneas = más memoria
+#shell = "/bin/zsh"       # por defecto, tu shell de inicio de sesión
 
 # false: Option sirve para escribir @ # [ ] { } en teclado español.
 # true:  Option actúa como Meta (Emacs, readline).
-option_as_alt = false
+#option_as_alt = false
 
 # Pide confirmación al cerrar un panel o salir con un programa en ejecución.
-confirm_close = true
+#confirm_close = true
+
+# Prompt de Brasa en zsh. Si tienes uno propio en tu .zshrc, se usa el tuyo.
+#prompt = true
 
 [ai]
-model = "opus"         # "haiku" responde más rápido
-effort = "low"
-# claude_path = "/ruta/a/claude"
+#model = "opus"           # "haiku" responde más rápido
+#effort = "low"
+#claude_path = "/ruta/a/claude"
 
-[theme]
-background = "#191614"
-foreground = "#e6ddd3"
-accent     = "#f2784b"
-selection  = "#4a3a31"
-#          negro      rojo       verde      amarillo   azul       magenta    cian       blanco
-normal = ["#2a2522", "#e5604d", "#9dbb6b", "#e3b25b", "#7fa6c9", "#c58ab0", "#7db8a8", "#d8cec3"]
-bright = ["#75695f", "#ff8068", "#b7d684", "#f7cb78", "#9dc3e6", "#dfa6cb", "#9ad4c4", "#faf3ea"]
+# Orden de los colores: negro, rojo, verde, amarillo, azul, magenta, cian, blanco.
+[light]
+#background = "#ffffff"
+#foreground = "#171717"
+#accent     = "#e5532d"
+#selection  = "#dbe4ee"
+#normal = ["#171717", "#c4291c", "#1a7f4b", "#8a5a00", "#0060c7", "#7a3fc4", "#0b7480", "#666666"]
+#bright = ["#737373", "#d93a2c", "#15803d", "#996300", "#0b6fe0", "#8f52dd", "#0a7f8c", "#3d3d3d"]
+
+[dark]
+#background = "#121212"
+#foreground = "#ededed"
+#accent     = "#ff7a52"
+#selection  = "#3a4048"
+#normal = ["#2a2a2a", "#ff6b61", "#62c98d", "#e5b567", "#6cb0ff", "#c99bf5", "#5cc8c8", "#cfcfcf"]
+#bright = ["#8a8a8a", "#ff8f87", "#84dca9", "#f5cd86", "#95c7ff", "#dcb9ff", "#84dede", "#ffffff"]

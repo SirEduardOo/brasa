@@ -9,7 +9,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::ai::{self, Suggestion};
-use crate::config::Theme;
+use crate::config::{Cursor, Theme};
 use crate::layout::Rect;
 use crate::pane::Pane;
 use crate::render::{Face, Renderer};
@@ -64,6 +64,7 @@ pub struct PaneStyle<'a> {
     /// La ventana está activa.
     pub active: bool,
     pub preedit: &'a str,
+    pub cursor: Cursor,
     /// Coincidencias visibles de la búsqueda, en orden.
     pub matches: &'a [Match],
 }
@@ -81,7 +82,15 @@ pub fn pane(r: &mut Renderer, p: &Pane, s: &PaneStyle) {
     let cursor = content.cursor;
     let cursor_at = point_to_viewport(offset, cursor.point)
         .filter(|c| cursor.shape != CursorShape::Hidden && c.line < p.size.lines);
-    let block = cursor.shape == CursorShape::Block && s.focused && s.active;
+    // En la línea de órdenes el cursor es una barra; vim y similares conservan
+    // el bloque, que ahí distingue los modos.
+    let shape = match cursor.shape {
+        CursorShape::Block if s.cursor == Cursor::Beam && !content.mode.contains(TermMode::ALT_SCREEN) => {
+            CursorShape::Beam
+        },
+        other => other,
+    };
+    let block = shape == CursorShape::Block && s.focused && s.active;
     let cursor_color = resolve(theme, colors, Color::Named(NamedColor::Cursor));
 
     // Primero los fondos, uniendo celdas contiguas; los glifos van encima.
@@ -158,7 +167,7 @@ pub fn pane(r: &mut Renderer, p: &Pane, s: &PaneStyle) {
             bar(x, y, m.line, m.h);
             bar(x + w - m.line, y, m.line, m.h);
         } else {
-            match cursor.shape {
+            match shape {
                 CursorShape::Beam => bar(x, y, t, m.h),
                 CursorShape::Underline => bar(x, y + m.h - t, w, t),
                 _ => bar(x, y, w, m.h),
@@ -215,11 +224,110 @@ pub fn pane(r: &mut Renderer, p: &Pane, s: &PaneStyle) {
         let x = p.rect.x + p.rect.w - w;
         r.rect(Rect { x, y, w, h }, theme.foreground.0, 0.35, w / 2.0);
     }
-    drop(term);
+}
 
-    if !s.focused {
-        r.rect(p.rect, theme.background.0, 0.4, 0.0);
+/// Acción de un botón de bloque.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action {
+    Explain,
+    Copy,
+}
+
+/// Bloque visible, listo para dibujar.
+pub struct BlockView {
+    pub id: u64,
+    /// Zona que ocupa, de lado a lado del panel.
+    pub rect: Rect,
+    /// Tiene otro bloque encima, del que lo separa una línea.
+    pub divided: bool,
+    /// Altura de la cabecera, si está en pantalla.
+    pub header: Option<f32>,
+    pub outcome: Option<String>,
+    pub failed: bool,
+    pub time: String,
+    pub selected: bool,
+    pub buttons: Vec<(Action, &'static str)>,
+}
+
+fn block_fill(b: &BlockView, theme: &Theme) -> Rgb {
+    let (bg, dark) = (theme.background.0, is_dark(theme));
+    let base = if b.failed { mix(bg, theme.normal[1].0, if dark { 0.08 } else { 0.045 }) } else { bg };
+    if b.selected { mix(base, theme.foreground.0, if dark { 0.06 } else { 0.035 }) } else { base }
+}
+
+/// Fondo y separación de los bloques; va debajo del texto.
+pub fn blocks(r: &mut Renderer, blocks: &[BlockView], theme: &Theme, scale: f32) {
+    let line = (scale * 0.5).round().max(1.0);
+    for b in blocks {
+        let fill = block_fill(b, theme);
+        if fill != theme.background.0 {
+            r.rect(b.rect, fill, 1.0, 0.0);
+        }
+        if b.divided {
+            r.rect(Rect { h: line, ..b.rect }, hairline(theme), 1.0, 0.0);
+        }
+        if b.failed || b.selected {
+            let color = if b.selected { theme.accent.0 } else { theme.normal[1].0 };
+            r.rect(Rect { w: (2.0 * scale).round(), ..b.rect }, color, 1.0, 0.0);
+        }
     }
+}
+
+/// Resultado, duración y botones, a la derecha de la cabecera. Si esta quedó
+/// fuera de la vista, los botones se muestran en la primera fila visible.
+pub fn block_tools(
+    r: &mut Renderer,
+    b: &BlockView,
+    pane: Rect,
+    theme: &Theme,
+    scale: f32,
+) -> Vec<(Action, Rect)> {
+    let mut hits = vec![];
+    if b.header.is_none() && b.buttons.is_empty() {
+        return hits;
+    }
+    let (gap, pad) = (12.0 * scale, 8.0 * scale);
+    let outcome = b.outcome.as_deref().unwrap_or_default();
+    let mut parts = vec![];
+    if !outcome.is_empty() {
+        let color = if b.failed { theme.normal[1].0 } else { secondary(theme) };
+        parts.push((outcome, color, None));
+    }
+    if !b.time.is_empty() {
+        parts.push((b.time.as_str(), secondary(theme), None));
+    }
+    parts.extend(b.buttons.iter().map(|(a, text)| (*text, theme.foreground.0, Some(*a))));
+    let widths: Vec<_> = parts
+        .iter()
+        .map(|(text, _, a)| r.measure(text, Face::Small) + if a.is_some() { pad * 2.0 } else { 0.0 })
+        .collect();
+    let total = widths.iter().sum::<f32>() + gap * parts.len().saturating_sub(1) as f32;
+    if parts.is_empty() || total + gap > pane.w {
+        return hits;
+    }
+
+    let row = r.cell.h;
+    let y = b.header.unwrap_or(pane.y);
+    let mut x = (pane.x + pane.w - total).round();
+    // Tapa el texto que quede debajo.
+    r.rect(Rect { x: x - gap, y, w: total + gap, h: row }, block_fill(b, theme), 1.0, 0.0);
+    let ty = (y + (row - r.line_height(Face::Small)) / 2.0).round();
+    let edge = (scale * 0.5).round().max(1.0);
+    for ((text, color, action), w) in parts.into_iter().zip(widths) {
+        let mut tx = x;
+        if let Some(a) = action {
+            let rect = Rect { x: x.round(), y: y - scale, w: w.round(), h: row + 2.0 * scale };
+            let inner = Rect { x: rect.x + edge, y: rect.y + edge, w: rect.w - edge * 2.0, h: rect.h - edge * 2.0 };
+            let (bg, fg) = (theme.background.0, theme.foreground.0);
+            r.rect(rect, mix(bg, fg, 0.18), 1.0, 5.0 * scale);
+            r.rect(inner, if is_dark(theme) { mix(bg, fg, 0.09) } else { bg }, 1.0, 5.0 * scale - edge);
+            hits.push((a, rect));
+            tx += pad;
+        }
+        r.label(text, Face::Small, tx, ty, f32::MAX, color);
+        x += w + gap;
+    }
+    hits
 }
 
 pub enum Panel {
@@ -232,147 +340,239 @@ pub enum Panel {
     Confirm { running: Vec<String>, all: bool },
 }
 
+/// Superficie flotante con borde fino y sombra.
+fn card(r: &mut Renderer, rect: Rect, border: Rgb, theme: &Theme, scale: f32) {
+    let radius = 10.0 * scale;
+    let edge = (scale * 0.5).round().max(1.0);
+    let black = Rgb { r: 0, g: 0, b: 0 };
+    let below = Rect { y: rect.y + 6.0 * scale, ..rect };
+    r.shadow(below, black, if is_dark(theme) { 0.55 } else { 0.16 }, radius, 22.0 * scale);
+    let outer = Rect {
+        x: rect.x - edge,
+        y: rect.y - edge,
+        w: rect.w + edge * 2.0,
+        h: rect.h + edge * 2.0,
+    };
+    r.rect(outer, border, 1.0, radius + edge);
+    let fill = if is_dark(theme) { mix(theme.background.0, theme.foreground.0, 0.06) } else { theme.background.0 };
+    r.rect(rect, fill, 1.0, radius);
+}
+
+pub fn is_dark(theme: &Theme) -> bool {
+    let c = theme.background.0;
+    c.r as u32 * 3 + c.g as u32 * 6 + (c.b as u32) < 1280
+}
+
+pub fn secondary(theme: &Theme) -> Rgb {
+    mix(theme.foreground.0, theme.background.0, 0.38)
+}
+
+pub fn hairline(theme: &Theme) -> Rgb {
+    mix(theme.background.0, theme.foreground.0, 0.11)
+}
+
+/// Tecla y lo que hace.
+type Hint = (&'static str, &'static str);
+
+/// Dibuja una tecla en su recuadro, centrada en `mid`; devuelve el ancho.
+pub fn keycap(r: &mut Renderer, key: &str, x: f32, mid: f32, theme: &Theme, scale: f32) -> f32 {
+    let pad = 5.0 * scale;
+    let w = (r.measure(key, Face::Small) + pad * 2.0).round();
+    let h = (r.line_height(Face::Small) + 3.0 * scale).round();
+    let rect = Rect { x: x.round(), y: (mid - h / 2.0).round(), w, h };
+    r.rect(rect, mix(theme.background.0, theme.foreground.0, 0.1), 1.0, 4.0 * scale);
+    let ty = (mid - r.line_height(Face::Small) / 2.0).round();
+    r.label(key, Face::Small, rect.x + pad, ty, w, secondary(theme));
+    w
+}
+
+fn hints_width(r: &mut Renderer, hints: &[Hint], scale: f32) -> f32 {
+    hints
+        .iter()
+        .map(|(key, what)| r.measure(key, Face::Small) + r.measure(what, Face::Small) + 30.0 * scale)
+        .sum()
+}
+
+/// Teclas disponibles, alineadas por la derecha.
+fn hints(r: &mut Renderer, hints: &[Hint], right: f32, mid: f32, theme: &Theme, scale: f32) {
+    let mut x = right - hints_width(r, hints, scale) + 14.0 * scale;
+    let ty = (mid - r.line_height(Face::Small) / 2.0).round();
+    for (key, what) in hints {
+        x += keycap(r, key, x, mid, theme, scale) + 6.0 * scale;
+        x += r.label(what, Face::Small, x, ty, f32::MAX, secondary(theme)) + 14.0 * scale;
+    }
+}
+
+fn caret(r: &mut Renderer, x: f32, y: f32, h: f32, theme: &Theme, scale: f32) {
+    r.rect(Rect { x: x.round(), y, w: (1.5 * scale).round(), h }, theme.accent.0, 1.0, 0.0);
+}
+
 /// Asistente: tarjeta sobre la parte inferior de la ventana.
 pub fn panel(r: &mut Renderer, panel: &Panel, preedit: &str, theme: &Theme, scale: f32) {
     let (win_w, win_h) = r.size();
-    let m = r.ui;
-    let (fg, bg, accent) = (theme.foreground.0, theme.background.0, theme.accent.0);
-    let dim = mix(fg, bg, 0.45);
-    let danger = theme.normal[1].0;
-    let line_h = (m.h * 1.35).round();
-    let pad = (14.0 * scale).round();
-    let w = (720.0 * scale).min(win_w - 32.0 * scale).max(m.w * 10.0).round();
-    let cols = ((w - pad * 2.0) / m.w) as usize;
-    let max_lines = (((win_h * 0.6) / line_h) as usize).max(3);
+    let (fg, dim, danger) = (theme.foreground.0, secondary(theme), theme.normal[1].0);
+    let line_h = (r.line_height(Face::Ui) * 1.3).round();
+    let pad = (16.0 * scale).round();
+    let w = (640.0 * scale).min(win_w - 32.0 * scale).max(120.0 * scale).round();
+    let inner = w - pad * 2.0;
+    let max_lines = (((win_h * 0.55) / line_h) as usize).max(3);
 
-    let mut lines: Vec<(String, Rgb)> = vec![];
-    let (title, hint) = match panel {
+    let mut lines: Vec<(String, Face, Rgb)> = vec![];
+    let mut add = |r: &mut Renderer, text: &str, face: Face, color: Rgb, skip: Skip| {
+        let all = wrap(text, inner, |c| r.advance(c, face));
+        let hidden = all.len().saturating_sub(max_lines);
+        let from = match skip {
+            Skip::ToEnd => hidden,
+            Skip::Lines(n) => n.min(hidden),
+        };
+        lines.extend(all.into_iter().skip(from).take(max_lines).map(|l| (l, face, color)));
+    };
+    const TOP: Skip = Skip::Lines(0);
+    const CLOSE: Hint = ("esc", "cerrar");
+    const COPY: Hint = ("⌘C", "copiar");
+
+    let mut writing = false;
+    let (title, keys): (&str, &[Hint]) = match panel {
         Panel::Input(text) => {
-            let wrapped = wrap(&format!("{text}{preedit}▏"), cols);
-            let skip = wrapped.len().saturating_sub(max_lines);
-            lines.extend(wrapped.into_iter().skip(skip).map(|l| (l, fg)));
-            ("¿Qué comando necesitas?", "↵ preguntar   esc cerrar")
+            writing = !text.is_empty() || !preedit.is_empty();
+            if writing {
+                add(r, &format!("{text}{preedit}"), Face::Ui, fg, Skip::ToEnd);
+            } else {
+                add(r, "¿Qué comando necesitas?", Face::Ui, dim, TOP);
+            }
+            ("", &[("↵", "preguntar"), CLOSE])
         },
         Panel::Loading { label, since } => {
-            let n = (since.elapsed().as_millis() / 120) as usize;
-            let bar: String = (0..5).map(|i| if i == n % 5 { '●' } else { '·' }).collect();
-            lines.push((bar, accent));
-            (*label, "esc cancelar")
+            let n = (since.elapsed().as_millis() / 240) as usize % 4;
+            add(r, &format!("{label}{}", ".".repeat(n)), Face::Ui, fg, TOP);
+            ("", &[("esc", "cancelar")])
         },
         Panel::Suggest(s) => {
-            let ok = ai::insertable(&s.command).is_some();
-            if !s.command.trim().is_empty() {
-                lines.extend(wrap(&s.command, cols).into_iter().map(|l| (l, accent)));
+            let empty = s.command.trim().is_empty();
+            if !empty {
+                add(r, &s.command, Face::Code, fg, TOP);
             }
             if s.destructive {
-                lines.push(("Cuidado: puede borrar o sobrescribir datos.".into(), danger));
+                add(r, "Cuidado: puede borrar o sobrescribir datos.", Face::Medium, danger, TOP);
             }
-            lines.extend(wrap(&s.explanation, cols).into_iter().map(|l| (l, dim)));
-            match (ok, s.command.trim().is_empty()) {
-                (true, _) => ("Comando sugerido", "↵ insertar sin ejecutar   ⌘C copiar   esc cerrar"),
-                (_, false) => ("Comando sugerido (varias líneas)", "⌘C copiar   esc cerrar"),
-                _ => ("Sin comando", "esc cerrar"),
+            add(r, &s.explanation, Face::Ui, dim, TOP);
+            match (ai::insertable(&s.command).is_some(), empty) {
+                (true, _) => ("Comando sugerido", &[("↵", "insertar sin ejecutar"), COPY, CLOSE]),
+                (_, false) => ("Comando sugerido, de varias líneas", &[COPY, CLOSE]),
+                _ => ("Sin comando", &[CLOSE]),
             }
         },
         Panel::Text { text, scroll } => {
-            let wrapped = wrap(text, cols);
-            let start = (*scroll).min(wrapped.len().saturating_sub(max_lines));
-            lines.extend(wrapped.into_iter().skip(start).take(max_lines).map(|l| (l, fg)));
-            ("Explicación", "↑↓ desplazar   ⌘C copiar   esc cerrar")
+            add(r, text, Face::Ui, fg, Skip::Lines(*scroll));
+            ("Explicación", &[("↑↓", "desplazar"), COPY, CLOSE])
         },
         Panel::Error(e) => {
-            lines.extend(wrap(e, cols).into_iter().take(max_lines).map(|l| (l, fg)));
-            ("Algo falló", "esc cerrar")
+            add(r, e, Face::Ui, fg, TOP);
+            ("Algo falló", &[CLOSE])
         },
         Panel::Confirm { running, all } => {
             let text = format!("Sigue en ejecución: {}. Se detendrá al cerrar.", running.join(", "));
-            lines.extend(wrap(&text, cols).into_iter().take(max_lines).map(|l| (l, fg)));
+            add(r, &text, Face::Ui, fg, TOP);
             if *all {
-                ("¿Salir de Brasa?", "↵ salir   esc cancelar")
+                ("¿Salir de Brasa?", &[("↵", "salir"), ("esc", "cancelar")])
             } else {
-                ("¿Cerrar este panel?", "↵ cerrar   esc cancelar")
+                ("¿Cerrar este panel?", &[("↵", "cerrar"), ("esc", "cancelar")])
             }
         },
     };
 
-    let h = pad * 2.0 + line_h * (lines.len() as f32 + 1.0) + pad * 0.5;
+    let head = if title.is_empty() { 0.0 } else { (line_h * 1.25).round() };
+    let foot = (r.line_height(Face::Small) + 20.0 * scale).round();
+    let h = pad + head + line_h * lines.len() as f32 + (10.0 * scale).round() + foot;
     let x = ((win_w - w) / 2.0).round();
-    let y = (win_h - h - 16.0 * scale).round();
-    let radius = 10.0 * scale;
-    let edge = scale.round();
-    let border = if matches!(panel, Panel::Error(_)) { danger } else { mix(bg, fg, 0.25) };
-    let outer = Rect { x: x - edge, y: y - edge, w: w + edge * 2.0, h: h + edge * 2.0 };
-    r.rect(outer, border, 1.0, radius + edge);
-    r.rect(Rect { x, y, w, h }, mix(bg, fg, 0.06), 1.0, radius);
+    let y = (win_h - h - 20.0 * scale).round();
+    let border = if matches!(panel, Panel::Error(_)) { danger } else { mix(theme.background.0, fg, 0.16) };
+    card(r, Rect { x, y, w, h }, border, theme, scale);
 
     let tx = x + pad;
     let mut ty = y + pad;
-    let inner = w - pad * 2.0;
-    let used = r.label(title, tx, ty, inner, fg, 1.0);
-    let hint_w = hint.width() as f32 * m.w;
-    if used + hint_w + m.w * 2.0 < inner {
-        r.label(hint, x + w - pad - hint_w, ty, hint_w + 1.0, dim, 1.0);
+    if !title.is_empty() {
+        r.label(title, Face::Medium, tx, ty, inner, fg);
+        ty += head;
     }
-    ty += line_h + pad * 0.5;
-    for (text, color) in &lines {
-        r.label(text, tx, ty, inner + 1.0, *color, 1.0);
+    let mut end = (tx, ty);
+    for (text, face, color) in &lines {
+        // Deja sitio al cursor delante del texto de ayuda.
+        let shift = if matches!(panel, Panel::Input(_)) && !writing { 4.0 * scale } else { 0.0 };
+        let used = r.label(text, *face, tx + shift, ty, inner, *color);
+        end = (if writing { tx + used } else { tx }, ty);
         ty += line_h;
     }
+    if matches!(panel, Panel::Input(_)) {
+        let line = r.line_height(Face::Ui);
+        caret(r, end.0, end.1, line, theme, scale);
+    }
+    let top = y + h - foot;
+    r.rect(Rect { x, y: top, w, h: (scale * 0.5).round().max(1.0) }, hairline(theme), 1.0, 0.0);
+    hints(r, keys, x + w - pad, top + foot / 2.0, theme, scale);
+}
+
+/// Qué parte se muestra de un texto que no cabe entero.
+enum Skip {
+    ToEnd,
+    Lines(usize),
 }
 
 /// Barra de búsqueda en la esquina superior derecha del panel.
 pub fn search_bar(r: &mut Renderer, pane: Rect, s: &Search, preedit: &str, theme: &Theme, scale: f32) {
-    let m = r.ui;
-    let (fg, bg) = (theme.foreground.0, theme.background.0);
-    let (hint, hint_color) = if s.found {
-        ("↑↓ saltar  esc", mix(fg, bg, 0.45))
-    } else {
-        ("Sin resultados", theme.normal[1].0)
-    };
-    let pad = (10.0 * scale).round();
-    let hint_w = hint.width() as f32 * m.w;
-    let w = (380.0 * scale).min(pane.w).round();
-    let h = (m.h + pad * 1.4).round();
+    let pad = (12.0 * scale).round();
+    let line = r.line_height(Face::Ui);
+    let w = (360.0 * scale).min(pane.w).round();
+    let h = (line + 18.0 * scale).round();
     let (x, y) = ((pane.x + pane.w - w).round(), pane.y);
-    let edge = scale.round();
-    let outer = Rect { x: x - edge, y: y - edge, w: w + edge * 2.0, h: h + edge * 2.0 };
-    r.rect(outer, mix(bg, fg, 0.25), 1.0, 8.0 * scale + edge);
-    r.rect(Rect { x, y, w, h }, mix(bg, fg, 0.06), 1.0, 8.0 * scale);
+    card(r, Rect { x, y, w, h }, mix(theme.background.0, theme.foreground.0, 0.16), theme, scale);
 
-    let ty = (y + (h - m.h) / 2.0).round();
-    let show_hint = w > hint_w + pad * 2.0 + m.w * 14.0;
-    let room = w - pad * 2.0 - if show_hint { hint_w + m.w } else { 0.0 };
+    let mid = y + h / 2.0;
+    let ty = (mid - line / 2.0).round();
+    let keys: &[Hint] = &[("↑↓", "saltar"), ("esc", "cerrar")];
+    let mut side = if s.found { hints_width(r, keys, scale) } else { r.measure("Sin resultados", Face::Small) };
+    if w - side < 160.0 * scale {
+        side = 0.0;
+    } else if s.found {
+        hints(r, keys, x + w - pad, mid, theme, scale);
+    } else {
+        let sy = (mid - r.line_height(Face::Small) / 2.0).round();
+        r.label("Sin resultados", Face::Small, x + w - pad - side, sy, side + 1.0, theme.normal[1].0);
+    }
+
     // Si no cabe se muestra el final, que es donde se escribe.
-    let cols = (room / m.w) as usize;
-    let mut text = format!("{}{preedit}▏", s.text);
-    while text.width() > cols && !text.is_empty() {
+    let room = w - pad * 2.5 - side;
+    let mut text = format!("{}{preedit}", s.text);
+    if text.is_empty() {
+        r.label("Buscar", Face::Ui, x + pad + 4.0 * scale, ty, room, secondary(theme));
+        return caret(r, x + pad, ty, line, theme, scale);
+    }
+    while r.measure(&text, Face::Ui) > room && !text.is_empty() {
         text.remove(0);
     }
-    r.label(&text, x + pad, ty, room + 1.0, fg, 1.0);
-    if show_hint {
-        r.label(hint, x + w - pad - hint_w, ty, hint_w + 1.0, hint_color, 1.0);
-    }
+    let used = r.label(&text, Face::Ui, x + pad, ty, room, theme.foreground.0);
+    caret(r, x + pad + used, ty, line, theme, scale);
 }
 
-/// Parte el texto en líneas de como máximo `cols` columnas, por palabras.
-pub fn wrap(text: &str, cols: usize) -> Vec<String> {
-    let cols = cols.max(1);
+/// Parte el texto por palabras en líneas que no pasen de `max`.
+pub fn wrap(text: &str, max: f32, mut advance: impl FnMut(char) -> f32) -> Vec<String> {
     let mut out = vec![];
     for paragraph in text.lines() {
-        let (mut line, mut width) = (String::new(), 0);
+        let (mut line, mut width) = (String::new(), 0.0);
         for word in paragraph.split_inclusive(' ') {
-            if width > 0 && width + word.trim_end().width() > cols {
+            let needed: f32 = word.trim_end().chars().map(&mut advance).sum();
+            if width > 0.0 && width + needed > max {
                 out.push(std::mem::take(&mut line));
-                width = 0;
+                width = 0.0;
             }
             for c in word.chars() {
-                let w = c.width().unwrap_or(0);
-                if width + w > cols {
+                let w = advance(c);
+                if width + w > max && !line.is_empty() {
                     if c == ' ' {
                         continue;
                     }
                     out.push(std::mem::take(&mut line));
-                    width = 0;
+                    width = 0.0;
                 }
                 line.push(c);
                 width += w;
@@ -389,15 +589,16 @@ mod tests {
 
     #[test]
     fn wrap_respects_width() {
-        assert_eq!(wrap("uno dos tres", 7), ["uno dos", "tres"]);
-        assert_eq!(wrap("abcdefgh", 3), ["abc", "def", "gh"]);
-        assert_eq!(wrap("a\n\nb", 5), ["a", "", "b"]);
-        assert!(wrap("ñandú 日本語 comando", 6).iter().all(|l| l.trim_end().width() <= 6));
+        let wrap = |text, max| wrap(text, max, |c| c.width().unwrap_or(0) as f32);
+        assert_eq!(wrap("uno dos tres", 7.0), ["uno dos", "tres"]);
+        assert_eq!(wrap("abcdefgh", 3.0), ["abc", "def", "gh"]);
+        assert_eq!(wrap("a\n\nb", 5.0), ["a", "", "b"]);
+        assert!(wrap("ñandú 日本語 comando", 6.0).iter().all(|l| l.trim_end().width() <= 6));
     }
 
     #[test]
     fn palette_covers_every_index() {
-        let t = Theme::default();
+        let t = Theme::dark();
         for i in 0..alacritty_terminal::term::color::COUNT {
             palette(&t, i);
         }

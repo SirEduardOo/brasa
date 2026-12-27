@@ -10,29 +10,33 @@ use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{TermMode, point_to_viewport, viewport_to_point};
+use alacritty_terminal::term::{Term, TermMode, point_to_viewport, viewport_to_point};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS, WindowExtMacOS};
-use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
+use winit::window::{Theme as SystemTheme, CursorIcon, UserAttentionType, Window, WindowId};
 
 use crate::ai::{self, Ask, Reply};
-use crate::config::{self, Config};
+use crate::blocks::{self, Block, Command};
+use crate::config::{self, Appearance, Config};
 use crate::keys;
 use crate::layout::{Axis, Dir, Node, PaneId, Rect, neighbor};
-use crate::pane::{Pane, Size};
+use crate::pane::{Listener, Pane, Size};
+use crate::macos;
 use crate::procs;
-use crate::render::Renderer;
+use crate::render::{Face, Renderer};
 use crate::search::Search;
-use crate::view::{self, Panel, PaneStyle};
+use crate::view::{self, Action, BlockView, Panel, PaneStyle};
 
-const BAR: f32 = 34.0;
+const BAR: f32 = 42.0;
 /// Espacio de los botones de cerrar, minimizar y ampliar.
-const TRAFFIC_LIGHTS: f32 = 84.0;
+const TRAFFIC_LIGHTS: f32 = 88.0;
 const MAX_EXPLAIN: usize = 12_000;
+/// Cuánto se muestra «Copiado» en el botón.
+const COPIED: Duration = Duration::from_millis(1500);
 
 #[derive(Debug)]
 pub enum UserEvent {
@@ -66,6 +70,19 @@ struct Mouse {
     click: Option<(Instant, Point<usize>, u8)>,
 }
 
+/// Bloque de un panel: el comando número `id` de ese panel.
+type BlockId = (PaneId, u64);
+
+/// Lo que se dibujó de los bloques en el último fotograma.
+#[derive(Default)]
+struct Drawn {
+    rects: Vec<(BlockId, Rect)>,
+    buttons: Vec<(BlockId, Action, Rect)>,
+    hover: Option<BlockId>,
+    /// Cuándo cambia el tiempo de un comando en marcha.
+    tick: Option<Instant>,
+}
+
 pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     cfg: Config,
@@ -87,6 +104,15 @@ pub struct App {
     search: Option<Search>,
     tab_rects: Vec<Rect>,
     ai_button: Rect,
+    new_button: Rect,
+    /// macOS está en modo oscuro.
+    system_dark: bool,
+    drawn: Drawn,
+    /// Bloque elegido con ⌘↑ y ⌘↓.
+    selected: Option<BlockId>,
+    /// Bloque recién copiado, para confirmarlo en su botón.
+    copied: Option<(BlockId, Instant)>,
+    icon: CursorIcon,
 }
 
 impl App {
@@ -112,6 +138,12 @@ impl App {
             search: None,
             tab_rects: vec![],
             ai_button: Rect::default(),
+            new_button: Rect::default(),
+            system_dark: false,
+            drawn: Drawn::default(),
+            selected: None,
+            copied: None,
+            icon: CursorIcon::Default,
         }
     }
 
@@ -308,7 +340,7 @@ impl App {
 
     fn apply_font(&mut self) {
         let (scale, pt) = (self.scale(), (self.cfg.font_size + self.zoom).clamp(6.0, 72.0));
-        let result = self.renderer.as_mut().map(|r| r.set_font(&self.cfg.font, pt, scale));
+        let result = self.renderer.as_mut().map(|r| r.set_font(&self.cfg.font, pt, self.cfg.line_height, scale));
         if let Some(Err(e)) = result {
             self.show_error(e);
         }
@@ -327,6 +359,11 @@ impl App {
         }
     }
 
+    fn apply_theme(&mut self) {
+        self.cfg.use_theme(self.system_dark);
+        self.redraw();
+    }
+
     fn reload_config(&mut self) {
         let time = config::modified();
         if time == self.cfg_time {
@@ -338,6 +375,11 @@ impl App {
                 self.cfg = cfg;
                 procs::set_confirm(self.cfg.confirm_close);
                 self.apply_option_key();
+                if let Some(w) = &self.window {
+                    w.set_theme(window_theme(self.cfg.appearance));
+                    self.system_dark = w.theme() == Some(SystemTheme::Dark);
+                }
+                self.apply_theme();
                 self.apply_font();
             },
             Err(e) => self.show_error(format!("Configuración sin aplicar. {e}")),
@@ -359,8 +401,161 @@ impl App {
         }
     }
 
-    /// Envía la selección o, si no hay, el texto visible del panel.
+    // --- Bloques ------------------------------------------------------------
+
+    fn with_block<R>(
+        &self,
+        (pane, id): BlockId,
+        read: impl FnOnce(&Term<Listener>, &Block, &Command) -> R,
+    ) -> Option<R> {
+        let p = self.panes.get(&pane)?;
+        let term = p.term.lock();
+        let log = p.log();
+        let block = blocks::all(&term, &log.key).into_iter().rfind(|b| b.id == id)?;
+        Some(read(&term, &block, log.get(id)?))
+    }
+
+    fn copy_block(&mut self, id: BlockId) {
+        let output = self.with_block(id, |term, b, c| {
+            blocks::text(term, blocks::output_start(term, b, c), b)
+        });
+        if let Some(text) = output.filter(|t| !t.is_empty()) {
+            self.copy(text);
+            self.copied = Some((id, Instant::now()));
+            self.redraw();
+        }
+    }
+
+    /// Envía el comando, su salida y su código. `false` si ya no está.
+    fn explain_block(&mut self, id: BlockId) -> bool {
+        let read = self.with_block(id, |term, b, c| {
+            (blocks::text(term, b.prompt, b), c.end.map(|(_, code)| code))
+        });
+        let Some((text, code)) = read else { return false };
+        let mut output = shorten(&text);
+        if let Some(code) = code {
+            output += &format!("\n[código de salida: {code}]");
+        }
+        let label = if code == Some(0) { "Explicando el comando" } else { "Explicando el error" };
+        self.ask(Ask::Explain { output }, label);
+        true
+    }
+
+    /// Va al comando anterior o siguiente y lo deja elegido.
+    fn step_block(&mut self, older: bool) {
+        let Some(id) = self.focus() else { return };
+        let Some(p) = self.panes.get(&id) else { return };
+        let mut term = p.term.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let list: Vec<_> = {
+            let log = p.log();
+            let all = blocks::all(&term, &log.key);
+            all.into_iter().filter(|b| log.get(b.id).is_some()).collect()
+        };
+        let now = self.selected.filter(|s| s.0 == id);
+        let at = now.and_then(|s| list.iter().position(|b| b.id == s.1));
+        let next = match (at, older) {
+            (Some(i), true) => Some(i.saturating_sub(1)),
+            (Some(i), false) => Some(i + 1),
+            (None, true) => list.len().checked_sub(1),
+            (None, false) => None,
+        };
+        let offset = term.grid().display_offset() as i32;
+        match next.and_then(|i| list.get(i)) {
+            Some(b) => {
+                let bottom = p.size.lines as i32 - 1 - offset;
+                if b.top.0 < -offset || b.end.0 > bottom {
+                    // Deja a la vista la línea que lo separa del anterior.
+                    term.scroll_display(Scroll::Delta(1 - b.top.0 - offset));
+                }
+                self.selected = Some((id, b.id));
+            },
+            None => {
+                term.scroll_display(Scroll::Bottom);
+                self.selected = None;
+            },
+        }
+        drop(term);
+        self.redraw();
+    }
+
+    /// Bloques visibles de un panel, con lo que hay que dibujar de cada uno.
+    fn block_views(&self, id: PaneId, slot: Rect, cell: f32, tick: &mut Option<Instant>) -> Vec<BlockView> {
+        let Some(p) = self.panes.get(&id) else { return vec![] };
+        let term = p.term.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return vec![];
+        }
+        let log = p.log();
+        let list = blocks::visible(&term, &log.key);
+        let offset = term.grid().display_offset() as i32;
+        let now = Instant::now();
+        let last_failed = log.last_failed();
+        let searching = self.search.as_ref().is_some_and(|s| s.target == id);
+        // El corte cae en mitad de la línea en blanco anterior a la cabecera.
+        let cut = |b: &Block| match b.top.0 + offset {
+            row if row > 0 => p.rect.y + (row as f32 - 0.5) * cell,
+            _ => slot.y,
+        };
+        let mut views: Vec<BlockView> = vec![];
+        for (i, b) in list.iter().enumerate() {
+            let (y, row) = (cut(b).round(), b.top.0 + offset);
+            let end = list.get(i + 1).map_or(slot.y + slot.h, |n| cut(n).round());
+            let rect = Rect { x: slot.x, y, w: slot.w, h: end - y };
+            let mut view = BlockView {
+                id: b.id,
+                rect,
+                divided: row > 1,
+                header: (row >= 0).then_some(p.rect.y + row as f32 * cell),
+                outcome: None,
+                failed: false,
+                time: String::new(),
+                selected: self.selected == Some((id, b.id)),
+                buttons: vec![],
+            };
+            if let Some(c) = log.get(b.id) {
+                view.outcome = c.outcome();
+                view.failed = c.failed();
+                if let Some((took, _)) = c.end {
+                    view.time = blocks::duration(took);
+                    let hover = rect.contains(self.mouse.x, self.mouse.y);
+                    let chosen = hover || view.selected;
+                    if chosen && !searching && blocks::output_start(&term, b, c) <= b.end {
+                        let done = self.copied.is_some_and(|(k, _)| k == (id, b.id));
+                        view.buttons.push((Action::Copy, if done { "Copiado" } else { "Copiar salida" }));
+                    }
+                    // Va al final para no moverse cuando aparece el de copiar.
+                    if view.failed && !searching && (chosen || last_failed == Some(b.id)) {
+                        view.buttons.push((Action::Explain, "Explicar error"));
+                    }
+                } else {
+                    let (text, change) = blocks::running(now - c.started);
+                    view.time = text;
+                    if view.header.is_some() {
+                        let at = now + change;
+                        *tick = Some(tick.map_or(at, |t| t.min(at)));
+                    }
+                }
+            }
+            views.push(view);
+        }
+        views
+    }
+
+    /// Con ⌘E se explica la selección; si no hay, el bloque elegido, el último
+    /// comando si falló o, en otro caso, el texto visible.
     fn explain(&mut self) {
+        let Some(p) = self.focused() else { return };
+        let selecting = p.term.lock().selection_to_string().is_some_and(|s| !s.trim().is_empty());
+        if !selecting && let Some(id) = self.focus() {
+            let failed = p.log().last_failed().map(|b| (id, b));
+            let block = self.selected.filter(|s| s.0 == id).or(failed);
+            if block.is_some_and(|b| self.explain_block(b)) {
+                return;
+            }
+        }
         let Some(p) = self.focused() else { return };
         let (text, label) = {
             let term = p.term.lock();
@@ -379,9 +574,7 @@ impl App {
         if text.is_empty() {
             return self.show_error("No hay texto que explicar en este panel.".into());
         }
-        // Si es muy largo interesa el final, donde suele estar el error.
-        let skip = text.chars().count().saturating_sub(MAX_EXPLAIN);
-        let output = text.chars().skip(skip).collect();
+        let output = shorten(text);
         self.ask(Ask::Explain { output }, label);
     }
 
@@ -495,6 +688,8 @@ impl App {
                 self.relayout();
             } else if shift && matches!(dir, Dir::Left | Dir::Right) {
                 self.cycle_tab(dir == Dir::Right);
+            } else if !shift && matches!(dir, Dir::Up | Dir::Down) {
+                self.step_block(dir == Dir::Up);
             } else {
                 return false;
             }
@@ -519,6 +714,8 @@ impl App {
                 let text = self.focused().and_then(|p| p.term.lock().selection_to_string());
                 if let Some(t) = text.filter(|t| !t.is_empty()) {
                     self.copy(t);
+                } else if let Some(b) = self.selected.filter(|s| Some(s.0) == self.focus()) {
+                    self.copy_block(b);
                 }
             },
             "v" => {
@@ -564,6 +761,12 @@ impl App {
         }
         if self.shortcut(key, el) {
             return;
+        }
+        if self.selected.take().is_some() {
+            self.redraw();
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                return;
+            }
         }
         let bytes = keys::encode(key, text, self.mods, self.mode(), self.cfg.option_as_alt);
         if let (Some(b), Some(p)) = (bytes, self.focused()) {
@@ -662,6 +865,36 @@ impl App {
         self.slots(tab).into_iter().find(|(_, r)| r.contains(x, y)).map(|(id, _)| id)
     }
 
+    fn button_under_mouse(&self) -> Option<(BlockId, Action)> {
+        // Los botones quedan tapados si el asistente está abierto.
+        let buttons = self.drawn.buttons.iter().filter(|_| self.assistant.is_none());
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        buttons.into_iter().find(|b| b.2.contains(x, y)).map(|b| (b.0, b.1))
+    }
+
+    /// Botones del bloque bajo el ratón y forma del cursor.
+    fn update_hover(&mut self) {
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        let hover = self.drawn.rects.iter().find(|(_, r)| r.contains(x, y)).map(|(id, _)| *id);
+        if hover != self.drawn.hover {
+            self.drawn.hover = hover;
+            self.redraw();
+        }
+        let icon = if y < self.area().y {
+            CursorIcon::Default
+        } else if self.button_under_mouse().is_some() {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Text
+        };
+        if icon != self.icon
+            && let Some(w) = &self.window
+        {
+            w.set_cursor(icon);
+            self.icon = icon;
+        }
+    }
+
     fn report_mouse(&self, id: PaneId, button: u8, pressed: bool) {
         let Some(p) = self.panes.get(&id) else { return };
         let (cell, _) = p.cell_at(self.mouse.x, self.mouse.y);
@@ -681,6 +914,8 @@ impl App {
             }
             if let Some(i) = self.tab_rects.iter().position(|r| r.contains(x, y)) {
                 self.select_tab(i);
+            } else if self.new_button.contains(x, y) {
+                self.new_tab();
             } else if self.ai_button.contains(x, y) {
                 self.open_panel(Panel::Input(String::new()));
             } else if let Some(w) = &self.window {
@@ -692,6 +927,18 @@ impl App {
         if self.focus() != Some(id) {
             self.tabs[self.current].focus = id;
             self.redraw();
+        }
+        if button == MouseButton::Left {
+            if let Some((block, action)) = self.button_under_mouse() {
+                match action {
+                    Action::Copy => self.copy_block(block),
+                    Action::Explain => {
+                        self.explain_block(block);
+                    },
+                }
+                return;
+            }
+            self.selected = None;
         }
         let p = &self.panes[&id];
         let code = match button {
@@ -860,6 +1107,9 @@ impl App {
         }
         let Some(mut r) = self.renderer.take() else { return };
         self.compose(&mut r);
+        if let Some(w) = &self.window {
+            macos::center_buttons(w, BAR);
+        }
         if r.take_overflow() {
             self.compose(&mut r);
         }
@@ -879,9 +1129,10 @@ impl App {
         let mut slots = vec![];
         tab.root.rects(area, scale.round(), &mut slots);
         let theme = &self.cfg.theme;
+        let mut drawn = Drawn::default();
         if slots.len() > 1 {
             // El color asoma por los huecos entre paneles.
-            r.rect(area, view::mix(theme.background.0, theme.foreground.0, 0.16), 1.0, 0.0);
+            r.rect(area, view::hairline(theme), 1.0, 0.0);
         }
         for (id, slot) in &slots {
             let Some(p) = self.panes.get(id) else { continue };
@@ -895,7 +1146,21 @@ impl App {
             let matches = search.map(|s| s.visible(&p.term.lock())).unwrap_or_default();
             let typing = focused && self.assistant.is_none() && !searching;
             let preedit = if typing { self.preedit.as_str() } else { "" };
-            view::pane(r, p, &PaneStyle { theme, focused, active: self.active, preedit, matches: &matches });
+            let views = self.block_views(*id, *slot, r.cell.h, &mut drawn.tick);
+            view::blocks(r, &views, theme, scale);
+            view::pane(r, p, &PaneStyle { theme, focused, active: self.active, preedit, cursor: self.cfg.cursor, matches: &matches });
+            for v in &views {
+                let block = (*id, v.id);
+                if v.rect.contains(self.mouse.x, self.mouse.y) {
+                    drawn.hover = Some(block);
+                }
+                drawn.rects.push((block, v.rect));
+                let buttons = view::block_tools(r, v, p.rect, theme, scale);
+                drawn.buttons.extend(buttons.into_iter().map(|(a, rect)| (block, a, rect)));
+            }
+            if !focused {
+                r.rect(*slot, theme.background.0, 0.3, 0.0);
+            }
             if let Some(s) = self.search.as_ref().filter(|_| searching) {
                 let preedit = if self.assistant.is_none() { self.preedit.as_str() } else { "" };
                 view::search_bar(r, p.rect, s, preedit, theme, scale);
@@ -904,44 +1169,71 @@ impl App {
         if let Some(a) = &self.assistant {
             view::panel(r, &a.panel, &self.preedit, theme, scale);
         }
+        self.drawn = drawn;
     }
 
     fn draw_bar(&mut self, r: &mut Renderer, scale: f32) {
         let theme = &self.cfg.theme;
         let (fg, bg) = (theme.foreground.0, theme.background.0);
+        let dim = view::secondary(theme);
         let (win_w, _) = r.size();
         let bar = (BAR * scale).round();
-        let text_y = ((bar - r.ui.h) / 2.0).round();
+        let mid = bar / 2.0;
+        let line = (scale * 0.5).round().max(1.0);
+        r.rect(Rect { x: 0.0, y: 0.0, w: win_w, h: bar }, view::mix(bg, fg, 0.025), 1.0, 0.0);
+        r.rect(Rect { x: 0.0, y: bar - line, w: win_w, h: line }, view::hairline(theme), 1.0, 0.0);
+
         let fullscreen = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
-        let left = if fullscreen { 10.0 } else { TRAFFIC_LIGHTS } * scale;
+        let left = if fullscreen { 12.0 } else { TRAFFIC_LIGHTS } * scale;
+        let text_y = (mid - r.line_height(Face::Ui) / 2.0).round();
 
-        let hint = "⌘I IA";
-        let hint_w = 5.0 * r.ui.w;
-        let right = win_w - hint_w - 14.0 * scale;
-        r.label(hint, right, text_y, hint_w + 1.0, view::mix(fg, bg, 0.5), 1.0);
-        self.ai_button = Rect { x: right - 6.0 * scale, y: 0.0, w: win_w - right, h: bar };
+        let (ask, key, gap) = ("Preguntar", "⌘I", 7.0 * scale);
+        let key_w = r.measure(key, Face::Small) + 10.0 * scale;
+        let right = (win_w - 14.0 * scale - key_w - gap - r.measure(ask, Face::Ui)).round();
+        let used = r.label(ask, Face::Ui, right, text_y, f32::MAX, dim);
+        view::keycap(r, key, right + used + gap, mid, theme, scale);
+        self.ai_button = Rect { x: right - 8.0 * scale, y: 0.0, w: win_w - right, h: bar };
 
-        let gap = 4.0 * scale;
+        // Cada pestaña mide lo que su título; si no caben, se reparten el sitio.
+        let (pad, gap) = (12.0 * scale, 4.0 * scale);
+        let new_w = 28.0 * scale;
+        let room = (right - 16.0 * scale - new_w - left).max(1.0);
         let n = self.tabs.len().max(1) as f32;
-        let w = ((right - left - gap * 4.0) / n - gap).clamp(1.0, 210.0 * scale).floor();
+        let share = (room / n - gap).max(1.0);
+        let titles: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| self.panes.get(&t.focus).map(tab_title).unwrap_or_default())
+            .collect();
+        let natural: Vec<_> = titles
+            .iter()
+            .map(|t| (r.measure(t, Face::Medium) + pad * 2.0).clamp(44.0 * scale, 220.0 * scale))
+            .collect();
+        let crowded = natural.iter().sum::<f32>() + gap * n > room;
         self.tab_rects.clear();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let rect = Rect {
-                x: (left + i as f32 * (w + gap)).round(),
-                y: (5.0 * scale).round(),
-                w,
-                h: bar - (10.0 * scale).round(),
-            };
+        let mut x = left;
+        for (i, title) in titles.iter().enumerate() {
+            let w = if crowded { natural[i].min(share) } else { natural[i] }.round();
+            let h = (27.0 * scale).round();
+            let rect = Rect { x: x.round(), y: (mid - h / 2.0).round(), w, h };
             self.tab_rects.push(rect);
             let current = i == self.current;
-            if current && self.tabs.len() > 1 {
-                r.rect(rect, view::mix(bg, fg, 0.12), 1.0, 6.0 * scale);
+            if current {
+                let edge = Rect { x: rect.x - line, y: rect.y - line, w: w + line * 2.0, h: h + line * 2.0 };
+                r.rect(edge, view::mix(bg, fg, 0.14), 1.0, 7.0 * scale + line);
+                let fill = if view::is_dark(theme) { view::mix(bg, fg, 0.08) } else { bg };
+                r.rect(rect, fill, 1.0, 7.0 * scale);
             }
-            let title = self.panes.get(&tab.focus).map(tab_title).unwrap_or_default();
-            let pad = 10.0 * scale;
-            let color = if current { fg } else { view::mix(fg, bg, 0.45) };
-            r.label(&title, rect.x + pad, text_y, w - pad * 2.0, color, 1.0);
+            let (face, color) = if current { (Face::Medium, fg) } else { (Face::Ui, dim) };
+            let text_w = r.measure(title, face).min(w - pad);
+            r.label(title, face, rect.x + ((w - text_w) / 2.0).round(), text_y, w - pad, color);
+            x += w + gap;
         }
+        let (cx, arm, t) = ((x + new_w / 2.0).round(), (5.0 * scale).round(), (1.2 * scale).round());
+        let cy = (mid - t / 2.0).round();
+        r.rect(Rect { x: cx - arm, y: cy, w: arm * 2.0, h: t }, dim, 1.0, 0.0);
+        r.rect(Rect { x: cx - (t / 2.0).round(), y: cy + (t / 2.0).round() - arm, w: t, h: arm * 2.0 }, dim, 1.0, 0.0);
+        self.new_button = Rect { x, y: 0.0, w: new_w, h: bar };
     }
 
     fn create_window(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -955,19 +1247,22 @@ impl App {
             .with_title("Brasa")
             .with_inner_size(LogicalSize::new(960.0, 620.0))
             .with_min_inner_size(LogicalSize::new(320.0, 200.0))
+            .with_theme(window_theme(self.cfg.appearance))
             .with_transparent(self.cfg.opacity < 1.0)
             .with_titlebar_transparent(true)
             .with_title_hidden(true)
             .with_fullsize_content_view(true);
         let window = Arc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
         window.set_ime_allowed(true);
+        self.system_dark = window.theme() == Some(SystemTheme::Dark);
         self.window = Some(window.clone());
+        self.apply_theme();
         self.apply_option_key();
 
         let mut font_error = None;
-        let renderer = Renderer::new(window.clone(), &self.cfg.font, self.cfg.font_size).or_else(|e| {
+        let renderer = Renderer::new(window.clone(), &self.cfg.font, self.cfg.font_size, self.cfg.line_height).or_else(|e| {
             font_error = Some(e);
-            Renderer::new(window, "Menlo", self.cfg.font_size)
+            Renderer::new(window, "Menlo", self.cfg.font_size, self.cfg.line_height)
         })?;
         self.renderer = Some(renderer);
         self.new_tab();
@@ -989,18 +1284,23 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            // Se vuelven a calcular al dibujar; así no se repite el aviso.
+            self.drawn.tick = None;
+            self.copied = self.copied.filter(|c| c.1.elapsed() < COPIED);
             self.redraw();
         }
     }
 
-    /// Solo hay temporizador mientras se anima la espera del asistente.
+    /// Solo hay temporizador si algo en pantalla cambia con el tiempo.
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let loading =
             matches!(&self.assistant, Some(Assistant { panel: Panel::Loading { .. }, .. }));
-        el.set_control_flow(if loading && !self.occluded {
-            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(120))
-        } else {
-            ControlFlow::Wait
+        let loading = loading.then(|| Instant::now() + Duration::from_millis(120));
+        let copied = self.copied.map(|c| c.1 + COPIED);
+        let next = [loading, copied, self.drawn.tick].into_iter().flatten().min();
+        el.set_control_flow(match next {
+            Some(at) if !self.occluded => ControlFlow::WaitUntil(at),
+            _ => ControlFlow::Wait,
         });
     }
 
@@ -1023,6 +1323,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.relayout();
             },
             WindowEvent::ScaleFactorChanged { .. } => self.apply_font(),
+            WindowEvent::ThemeChanged(t) => {
+                self.system_dark = t == SystemTheme::Dark;
+                self.apply_theme();
+            },
             WindowEvent::Occluded(hidden) => {
                 self.occluded = hidden;
                 self.redraw();
@@ -1046,13 +1350,12 @@ impl ApplicationHandler<UserEvent> for App {
             },
             WindowEvent::Ime(ime) => self.ime(ime),
             WindowEvent::CursorMoved { position: PhysicalPosition { x, y }, .. } => {
-                let bar = self.area().y;
-                let was_text = self.mouse.y >= bar;
                 self.mouse_moved(x as f32, y as f32);
-                let is_text = self.mouse.y >= bar;
-                if let Some(w) = self.window.as_ref().filter(|_| was_text != is_text) {
-                    w.set_cursor(if is_text { CursorIcon::Text } else { CursorIcon::Default });
-                }
+                self.update_hover();
+            },
+            WindowEvent::CursorLeft { .. } if self.mouse.drag.is_none() => {
+                (self.mouse.x, self.mouse.y) = (-1.0, -1.0);
+                self.update_hover();
             },
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
                 self.mouse_down(button);
@@ -1061,6 +1364,27 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             _ => {},
         }
+    }
+}
+
+/// Si es muy largo conserva la primera línea, que suele ser el comando, y el
+/// final, donde suele estar el error.
+fn shorten(text: &str) -> String {
+    let extra = text.chars().count().saturating_sub(MAX_EXPLAIN);
+    if extra == 0 {
+        return text.into();
+    }
+    let first: String = text.lines().next().unwrap_or_default().chars().take(500).collect();
+    let tail: String = text.chars().skip(extra).collect();
+    format!("{first}\n[…]\n{tail}")
+}
+
+/// `None` deja que la ventana siga al sistema.
+fn window_theme(a: Appearance) -> Option<SystemTheme> {
+    match a {
+        Appearance::Auto => None,
+        Appearance::Light => Some(SystemTheme::Light),
+        Appearance::Dark => Some(SystemTheme::Dark),
     }
 }
 
@@ -1133,6 +1457,13 @@ mod tests {
         assert_eq!(url_in(&c, 10).as_deref(), Some("https://a.mx/x?y=1"));
         assert_eq!(url_in(&c, 1), None);
         assert_eq!(url_in(&c, 3), None);
+    }
+
+    #[test]
+    fn long_text_keeps_command_and_ending() {
+        assert_eq!(shorten("❯ ls"), "❯ ls");
+        let s = shorten(&format!("❯ make\n{}\nerror", "ñ".repeat(MAX_EXPLAIN)));
+        assert!(s.starts_with("❯ make\n[…]\n") && s.ends_with("error"));
     }
 
     #[test]
