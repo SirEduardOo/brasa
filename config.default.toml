@@ -22,6 +22,10 @@
 # Prompt de Brasa en zsh. Si tienes uno propio en tu .zshrc, se usa el tuyo.
 #prompt = true
 
+# Sugerencias al escribir: la continuación en gris y la lista de carpetas.
+# Usan la integración con zsh, así que también necesitan prompt = true.
+#suggestions = true
+
 [ai]
 #model = "opus"           # "haiku" responde más rápido
 #effort = "low"

@@ -20,7 +20,7 @@ use winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS, WindowExtMac
 use winit::window::{Theme as SystemTheme, CursorIcon, UserAttentionType, Window, WindowId};
 
 use crate::ai::{self, Ask, Reply};
-use crate::blocks::{self, Block, Command};
+use crate::blocks::{self, Block, Command, Shell};
 use crate::config::{self, Appearance, Config};
 use crate::keys;
 use crate::layout::{Axis, Dir, Node, PaneId, Rect, neighbor};
@@ -29,6 +29,7 @@ use crate::macos;
 use crate::procs;
 use crate::render::{Face, Renderer};
 use crate::search::Search;
+use crate::suggest::{self, Entry, Folders, History, Target};
 use crate::view::{self, Action, BlockView, Panel, PaneStyle};
 
 const BAR: f32 = 42.0;
@@ -40,11 +41,17 @@ const MAX_EXPLAIN: usize = 12_000;
 const OUTPUT_FRAME: Duration = Duration::from_millis(15);
 /// Cuánto se muestra «Copiado» en el botón.
 const COPIED: Duration = Duration::from_millis(1500);
+/// Cuánto vale la lectura de una carpeta antes de repetirla en segundo plano.
+const LISTING_AGE: Duration = Duration::from_secs(1);
+const MAX_LISTINGS: usize = 32;
 
 #[derive(Debug)]
 pub enum UserEvent {
     Term(PaneId, Event),
     Ai(u64, Result<Reply, String>),
+    Shell(PaneId, Shell),
+    History(Vec<String>),
+    Listing(PathBuf, Vec<Entry>),
     /// macOS pidió cerrar la app con programas en ejecución.
     Quit,
 }
@@ -84,6 +91,19 @@ struct Drawn {
     hover: Option<BlockId>,
     /// Cuándo cambia el tiempo de un comando en marcha.
     tick: Option<Instant>,
+    /// Opciones de la lista de sugerencias, y la lista entera.
+    options: Vec<(usize, Rect)>,
+    list: Rect,
+}
+
+/// Lo que se usa para sugerir, común a todos los paneles.
+struct Memory {
+    home: PathBuf,
+    history: History,
+    history_file: Option<PathBuf>,
+    folders: Folders,
+    /// Carpetas leídas. `None` mientras se leen por primera vez.
+    listings: HashMap<PathBuf, (Instant, Option<Vec<Entry>>)>,
 }
 
 pub struct App {
@@ -117,11 +137,21 @@ pub struct App {
     copied: Option<(BlockId, Instant)>,
     icon: CursorIcon,
     last_draw: Instant,
+    memory: Memory,
 }
 
 impl App {
     pub fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let memory = Memory {
+            history: History::default(),
+            history_file: None,
+            folders: Folders::load(&Folders::file(&home)),
+            listings: HashMap::new(),
+            home,
+        };
         Self {
+            memory,
             proxy,
             cfg: Config::default(),
             cfg_time: None,
@@ -663,6 +693,209 @@ impl App {
         self.redraw();
     }
 
+    // --- Sugerencias --------------------------------------------------------
+
+    fn shell_event(&mut self, id: PaneId, event: Shell) {
+        let Some(p) = self.panes.get_mut(&id).filter(|_| self.cfg.suggestions) else { return };
+        let h = &mut p.hint;
+        h.stale = false;
+        h.tab = false;
+        match event {
+            Shell::Line(line) => {
+                if line.is_empty() {
+                    (h.asked, h.dismissed) = (None, None);
+                    // Al empezar un prompt; antes de un `cd` ya se sabe dónde está.
+                    let dir = p.cwd();
+                    let h = &mut p.hint;
+                    if dir != h.dir
+                        && let Some(d) = &dir
+                        && self.memory.folders.visit(d, &self.memory.home)
+                    {
+                        let _ = self.memory.folders.save(&Folders::file(&self.memory.home));
+                    }
+                    h.dir = dir;
+                }
+                p.hint.line = Some(line);
+                self.suggest(id);
+            },
+            Shell::Busy => {
+                h.line = None;
+                h.clear();
+            },
+            Shell::Run(command) => {
+                h.line = None;
+                h.clear();
+                if let Some(dir) = &h.dir {
+                    self.memory.history.push(dir, &command);
+                }
+            },
+            Shell::History(file) => {
+                let file = PathBuf::from(file);
+                if self.memory.history_file.as_ref() != Some(&file) {
+                    self.memory.history_file = Some(file.clone());
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let _ = proxy.send_event(UserEvent::History(History::load(&file)));
+                    });
+                }
+            },
+        }
+    }
+
+    /// Pide leer una carpeta si hace falta. Se hace en otro hilo: un disco de red
+    /// o un permiso de macOS pueden tardar. `false` si aún no hay nada.
+    fn read_folder(&mut self, target: &Target) -> bool {
+        let listings = &mut self.memory.listings;
+        let known = listings.get(&target.dir);
+        let ready = known.is_some_and(|l| l.1.is_some());
+        if known.is_none_or(|l| l.1.is_some() && l.0.elapsed() > LISTING_AGE) {
+            if listings.len() >= MAX_LISTINGS {
+                listings.retain(|_, l| l.0.elapsed() < LISTING_AGE);
+            }
+            let old = listings.remove(&target.dir).and_then(|l| l.1);
+            listings.insert(target.dir.clone(), (Instant::now(), old));
+            let (dir, proxy) = (target.dir.clone(), self.proxy.clone());
+            std::thread::spawn(move || {
+                let list = suggest::read_dir(&dir);
+                let _ = proxy.send_event(UserEvent::Listing(dir, list));
+            });
+        }
+        ready
+    }
+
+    /// Recalcula lo que se sugiere para lo que hay escrito en un panel.
+    fn suggest(&mut self, id: PaneId) {
+        let Some(h) = self.panes.get(&id).map(|p| &p.hint) else { return };
+        let Some(line) = h.line.clone() else { return };
+        let word = suggest::parse(&line);
+        let home = self.memory.home.clone();
+        let target = h.dir.as_ref().and_then(|d| word.as_ref()?.target(d, &home));
+        let start = word.as_ref().map(|w| w.start);
+        let open = h.asked == start || h.typed && target.as_ref().is_some_and(|t| t.navigating);
+        let tab = h.tab;
+        let mut items = vec![];
+        let mut ready = true;
+        if let (Some(w), Some(t)) = (&word, &target)
+            && (tab || open && h.dismissed != start)
+        {
+            ready = self.read_folder(t);
+            if ready && let Some((_, Some(list))) = self.memory.listings.get(&t.dir) {
+                items = w.items(list, t, &self.memory.folders, &home);
+            }
+        }
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let h = &mut p.hint;
+        if tab && ready {
+            h.tab = false;
+            match &items[..] {
+                // zsh sabe completar otras cosas.
+                [] => return p.send(&b"\t"[..]),
+                [only] if only.close => {
+                    let only = only.clone();
+                    h.typed = true;
+                    return self.insert(id, &only);
+                },
+                _ => {
+                    (h.asked, h.dismissed) = (start, None);
+                    h.items = items;
+                    h.selected = Some(0);
+                },
+            }
+        } else {
+            // Si solo queda lo que ya está escrito, la lista no aporta nada.
+            if matches!(&items[..], [only] if only.exact) {
+                items.clear();
+            }
+            if items != h.items {
+                h.items = items;
+                h.selected = None;
+            }
+        }
+        h.update_ghost(&self.memory.history);
+        self.redraw();
+    }
+
+    /// Escribe texto en la línea de órdenes como si se hubiera tecleado.
+    fn type_in(&mut self, id: PaneId, bytes: Vec<u8>) {
+        let Some(p) = self.panes.get_mut(&id).filter(|_| !bytes.is_empty()) else { return };
+        p.hint.stale = true;
+        p.hint.typed = true;
+        p.input(bytes);
+    }
+
+    fn insert(&mut self, id: PaneId, item: &suggest::Item) {
+        let line = self.panes.get(&id).and_then(|p| p.hint.line.as_deref());
+        let Some(word) = line.and_then(suggest::parse) else { return };
+        let bytes = suggest::edit(word.raw, &item.text);
+        self.type_in(id, bytes);
+    }
+
+    /// `true` si la tecla era para las sugerencias.
+    fn suggest_key(&mut self, key: &Key) -> bool {
+        let Some(id) = self.focus() else { return false };
+        let Key::Named(key) = key else { return self.accept_with_control(id, key) };
+        let Some(p) = self.panes.get_mut(&id) else { return false };
+        let h = &mut p.hint;
+        if h.line.is_none() || h.stale || self.mods.control_key() {
+            return false;
+        }
+        let (shift, alt, cmd) = (self.mods.shift_key(), self.mods.alt_key(), self.mods.super_key());
+        let plain = !(shift || alt || cmd);
+        let open = !h.items.is_empty();
+        let last = h.items.len().saturating_sub(1);
+        match key {
+            NamedKey::ArrowRight if !shift && !h.ghost.is_empty() => {
+                let text = if alt { suggest::first_word(&h.ghost) } else { &h.ghost };
+                let bytes = text.as_bytes().to_vec();
+                self.type_in(id, bytes);
+                return true;
+            },
+            NamedKey::Tab if plain => {
+                match h.choice().map(|i| h.items[i].clone()) {
+                    Some(item) => self.insert(id, &item),
+                    None if open => h.selected = Some(0),
+                    None => {
+                        h.tab = true;
+                        self.suggest(id);
+                        return true;
+                    },
+                }
+            },
+            NamedKey::Tab if shift && open => h.selected = Some(h.selected.map_or(last, |i| i.saturating_sub(1))),
+            NamedKey::ArrowDown if plain && open => h.selected = Some(h.selected.map_or(0, |i| (i + 1).min(last))),
+            NamedKey::ArrowUp if plain && h.selected.is_some() => {
+                h.selected = h.selected.and_then(|i| i.checked_sub(1));
+            },
+            NamedKey::Enter if plain && h.selected.is_some() => {
+                let item = h.items[h.selected.unwrap_or(0).min(last)].clone();
+                self.insert(id, &item);
+            },
+            NamedKey::Escape if plain && open => {
+                h.asked = None;
+                h.dismissed = h.line.as_deref().and_then(suggest::parse).map(|w| w.start);
+                h.clear();
+            },
+            _ => return false,
+        }
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.hint.update_ghost(&self.memory.history);
+        }
+        self.redraw();
+        true
+    }
+
+    /// Ctrl+E y Ctrl+F, como en otras terminales con sugerencias.
+    fn accept_with_control(&mut self, id: PaneId, key: &Key) -> bool {
+        let accept = self.mods.control_key() && matches!(key, Key::Character(c) if matches!(c.as_str(), "e" | "f"));
+        let Some(h) = self.panes.get(&id).map(|p| &p.hint).filter(|_| accept) else { return false };
+        if h.stale || h.line.is_none() || h.ghost.is_empty() {
+            return false;
+        }
+        let bytes = h.ghost.clone().into_bytes();
+        self.type_in(id, bytes);
+        true
+    }
+
     // --- Teclado ------------------------------------------------------------
 
     /// Atajos con ⌘. Devuelve `true` si la tecla ya se atendió.
@@ -728,7 +961,9 @@ impl App {
             "v" => {
                 if let Some(text) = self.clipboard_text() {
                     let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
-                    if let Some(p) = self.focused() {
+                    let id = self.focus().unwrap_or(0);
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        (p.hint.stale, p.hint.typed) = (true, false);
                         p.input(keys::paste(&text, bracketed));
                     }
                 }
@@ -775,8 +1010,16 @@ impl App {
                 return;
             }
         }
+        if self.suggest_key(key) {
+            return;
+        }
         let bytes = keys::encode(key, text, self.mods, self.mode(), self.cfg.option_as_alt);
-        if let (Some(b), Some(p)) = (bytes, self.focused()) {
+        let writes = matches!(key, Key::Character(_) | Key::Named(NamedKey::Space | NamedKey::Backspace));
+        if let (Some(b), Some(id)) = (bytes, self.focus())
+            && let Some(p) = self.panes.get_mut(&id)
+        {
+            p.hint.stale = true;
+            p.hint.typed = writes && !self.mods.control_key();
             p.input(b);
         }
     }
@@ -853,8 +1096,8 @@ impl App {
                         self.search_changed();
                     },
                     None => {
-                        if let Some(p) = self.focused() {
-                            p.input(text.into_bytes());
+                        if let Some(id) = self.focus() {
+                            self.type_in(id, text.into_bytes());
                         }
                     },
                 }
@@ -879,6 +1122,13 @@ impl App {
         buttons.into_iter().find(|b| b.2.contains(x, y)).map(|b| (b.0, b.1))
     }
 
+    /// Opción de la lista bajo el ratón; `None` dentro si es el borde.
+    fn option_under_mouse(&self) -> Option<Option<usize>> {
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        let inside = self.assistant.is_none() && self.drawn.list.contains(x, y);
+        inside.then(|| self.drawn.options.iter().find(|o| o.1.contains(x, y)).map(|o| o.0))
+    }
+
     /// Botones del bloque bajo el ratón y forma del cursor.
     fn update_hover(&mut self) {
         let (x, y) = (self.mouse.x, self.mouse.y);
@@ -889,7 +1139,7 @@ impl App {
         }
         let icon = if y < self.area().y {
             CursorIcon::Default
-        } else if self.button_under_mouse().is_some() {
+        } else if self.option_under_mouse().is_some() || self.button_under_mouse().is_some() {
             CursorIcon::Pointer
         } else {
             CursorIcon::Text
@@ -927,6 +1177,14 @@ impl App {
                 self.open_panel(Panel::Input(String::new()));
             } else if let Some(w) = &self.window {
                 let _ = w.drag_window();
+            }
+            return;
+        }
+        if let Some(option) = self.option_under_mouse() {
+            let Some(id) = self.focus().filter(|_| button == MouseButton::Left) else { return };
+            let hint = self.panes.get(&id).map(|p| &p.hint).filter(|h| !h.stale);
+            if let Some(item) = hint.and_then(|h| h.items.get(option?).cloned()) {
+                self.insert(id, &item);
             }
             return;
         }
@@ -1161,6 +1419,7 @@ impl App {
             let matches = search.map(|s| s.visible(&p.term.lock())).unwrap_or_default();
             let typing = focused && self.assistant.is_none() && !searching;
             let preedit = if typing { self.preedit.as_str() } else { "" };
+            let hint = Some(&p.hint).filter(|h| typing && preedit.is_empty() && self.cfg.suggestions && h.line.is_some());
             let views = self.block_views(*id, *slot, r.cell.h, &mut drawn.tick);
             view::blocks(r, &views, theme, scale);
             view::pane(r, p, &PaneStyle { theme, focused, active: self.active, preedit, cursor: self.cfg.cursor, matches: &matches });
@@ -1175,6 +1434,9 @@ impl App {
             }
             if !focused {
                 r.rect(*slot, theme.background.0, 0.3, 0.0);
+            }
+            if let Some(h) = hint {
+                (drawn.list, drawn.options) = view::suggestions(r, p, *slot, h, theme, scale);
             }
             if let Some(s) = self.search.as_ref().filter(|_| searching) {
                 let preedit = if self.assistant.is_none() { self.preedit.as_str() } else { "" };
@@ -1336,6 +1598,14 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Term(id, event) => self.term_event(id, event, el),
             UserEvent::Ai(generation, reply) => self.ai_reply(generation, reply),
             UserEvent::Quit => self.request_close(None, el),
+            UserEvent::Shell(id, event) => self.shell_event(id, event),
+            UserEvent::History(saved) => self.memory.history.set_saved(saved),
+            UserEvent::Listing(dir, list) => {
+                self.memory.listings.insert(dir, (Instant::now(), Some(list)));
+                if let Some(id) = self.focus() {
+                    self.suggest(id);
+                }
+            },
         }
     }
 

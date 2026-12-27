@@ -15,6 +15,7 @@ use crate::layout::Rect;
 use crate::pane::Pane;
 use crate::render::{Face, Renderer};
 use crate::search::Search;
+use crate::suggest::{self, Hint};
 
 pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
@@ -243,6 +244,150 @@ pub fn pane(r: &mut Renderer, p: &Pane, s: &PaneStyle) {
     }
 }
 
+/// Filas de la lista de sugerencias a la vez.
+const MAX_ROWS: usize = 8;
+
+/// Continuación en gris y lista de opciones, junto al cursor. Devuelve la zona
+/// de la lista y la de cada opción.
+pub fn suggestions(
+    r: &mut Renderer,
+    p: &Pane,
+    slot: Rect,
+    h: &Hint,
+    theme: &Theme,
+    scale: f32,
+) -> (Rect, Vec<(usize, Rect)>) {
+    let none = (Rect::default(), vec![]);
+    let Some(line) = &h.line else { return none };
+    let m = r.cell;
+    let (row, col, free) = {
+        let term = p.term.lock();
+        let grid = term.grid();
+        let at = grid.cursor.point;
+        if grid.display_offset() > 0 || term.mode().contains(TermMode::ALT_SCREEN) || at.line.0 < 0 {
+            return none;
+        }
+        let cells = &grid[at.line];
+        // Si la pantalla aún no refleja lo escrito, este fotograma no dibuja nada.
+        let typed = line.chars().next_back().filter(|c| c.width() == Some(1));
+        if let Some(c) = typed.filter(|_| at.column.0 > 0 && !grid.cursor.input_needs_wrap)
+            && cells[at.column - 1].c != c
+        {
+            return none;
+        }
+        let from = at.column.0 + grid.cursor.input_needs_wrap as usize;
+        let free = (from..p.size.cols).take_while(|&c| matches!(cells[Column(c)].c, ' ' | '\t')).count();
+        (at.line.0 as usize, at.column.0, free)
+    };
+    let (x, y) = (p.rect.x + col as f32 * m.w, p.rect.y + row as f32 * m.h);
+
+    let color = mix(theme.foreground.0, theme.background.0, 0.58);
+    let long = h.ghost.width() > free;
+    let mut cx = 0;
+    for ch in h.ghost.chars() {
+        let w = ch.width().unwrap_or(0);
+        if long && cx + w + 1 > free {
+            if cx < free {
+                r.glyph('…', Face::Regular, x + cx as f32 * m.w, y, color, 1.0);
+            }
+            break;
+        }
+        r.glyph(ch, Face::Regular, x + cx as f32 * m.w, y, color, 1.0);
+        cx += w;
+    }
+    if h.items.is_empty() {
+        return none;
+    }
+
+    // Las filas visibles siguen a la elegida.
+    let shown = h.items.len().min(MAX_ROWS);
+    let first = h.selected.map_or(0, |i| (i + 1).saturating_sub(shown));
+    let rows = first..first + shown;
+    let (pad, inset) = ((10.0 * scale).round(), (4.0 * scale).round());
+    let row_h = (m.h * 1.2).round();
+    let foot = (r.line_height(Face::Small) + 12.0 * scale).round();
+    let keys: &[Keys] = if h.selected.is_some() {
+        &[("↵", "elegir"), ("esc", "cerrar")]
+    } else {
+        &[("tab", "completar"), ("↑↓", "elegir")]
+    };
+    const RECENT: &str = "reciente";
+    let tag = r.measure(RECENT, Face::Small) + 16.0 * scale;
+    let count = if h.items.len() > shown { format!("{} de {}", h.choice().unwrap_or(0) + 1, h.items.len()) } else { String::new() };
+    let foot_w = hints_width(r, keys, scale) + r.measure(&count, Face::Small);
+    let widest = h.items[rows.clone()]
+        .iter()
+        .map(|i| (i.label.width() + 1) as f32 * m.w + if i.recent { tag } else { 0.0 })
+        .fold(foot_w, f32::max);
+    let w = (widest + (pad + inset) * 2.0).min(slot.w - 16.0 * scale).max(60.0 * scale).round();
+    let height = |n: usize| inset * 2.0 + row_h * n as f32 + foot;
+    let gap = (6.0 * scale).round();
+    let (below, above) = (slot.y + slot.h - (y + m.h) - gap, y - m.h - slot.y - gap);
+    let full = height(shown);
+    // Por encima deja a la vista la carpeta y la rama, que van en la fila anterior.
+    let up = below < full && above > below;
+    let fit = (((if up { above } else { below }) - height(0)) / row_h).max(0.0) as usize;
+    let shown = shown.min(fit);
+    if shown == 0 {
+        return none;
+    }
+    let first = h.selected.map_or(0, |i| (i + 1).saturating_sub(shown));
+    let word = suggest::parse(line).map_or(0, |w| w.raw.width());
+    let left = x - word as f32 * m.w - pad - inset;
+    let left = left.min(slot.x + slot.w - w - 8.0 * scale).max(slot.x + 8.0 * scale).round();
+    let top = if up { y - m.h - gap - height(shown) } else { y + m.h + gap }.round();
+    let area = Rect { x: left, y: top, w, h: height(shown) };
+    card(r, area, mix(theme.background.0, theme.foreground.0, 0.16), theme, scale);
+
+    let mut hits = vec![];
+    for (n, (i, item)) in h.items.iter().enumerate().skip(first).take(shown).enumerate() {
+        let rect = Rect { x: left + inset, y: top + inset + n as f32 * row_h, w: w - inset * 2.0, h: row_h };
+        // Más suave la que insertaría Tab sin haberla elegido.
+        if h.choice() == Some(i) {
+            let strong = if is_dark(theme) { 0.16 } else { 0.08 };
+            let amount = if h.selected.is_some() { strong } else { strong * 0.5 };
+            r.rect(rect, mix(theme.background.0, theme.foreground.0, amount), 1.0, 6.0 * scale);
+        }
+        let mut room = rect.w - pad * 2.0;
+        if item.recent {
+            let ty = (rect.y + (row_h - r.line_height(Face::Small)) / 2.0).round();
+            r.label(RECENT, Face::Small, rect.x + rect.w - pad - tag + 16.0 * scale, ty, tag, secondary(theme));
+            room -= tag;
+        }
+        // De una ruta larga importa el final.
+        let cells = (room / m.w).max(1.0) as usize;
+        let mut text = item.label.clone();
+        if item.folder {
+            text.push('/');
+        }
+        if text.width() > cells {
+            let mut skip = text.width() + 1 - cells;
+            text = std::iter::once('…').chain(text.chars().skip_while(|c| {
+                let hide = skip > 0;
+                skip = skip.saturating_sub(c.width().unwrap_or(0));
+                hide
+            })).collect();
+        }
+        let ty = (rect.y + (row_h - m.h) / 2.0).round();
+        let color = if item.folder { theme.foreground.0 } else { secondary(theme) };
+        let mut tx = rect.x + pad;
+        for ch in text.chars() {
+            r.glyph(ch, Face::Regular, tx.round(), ty, color, 1.0);
+            tx += ch.width().unwrap_or(0) as f32 * m.w;
+        }
+        hits.push((i, rect));
+    }
+    let line_y = top + area.h - foot;
+    r.rect(Rect { x: left, y: line_y, w, h: (scale * 0.5).round().max(1.0) }, hairline(theme), 1.0, 0.0);
+    let mid = line_y + foot / 2.0;
+    let ty = (mid - r.line_height(Face::Small) / 2.0).round();
+    r.label(&count, Face::Small, left + pad + inset, ty, w, secondary(theme));
+    if foot_w + (pad + inset) * 2.0 <= w + 1.0 {
+        hints(r, keys, left + w - pad, mid, theme, scale);
+    }
+    (area, hits)
+}
+
 /// Acción de un botón de bloque.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -389,7 +534,7 @@ pub fn hairline(theme: &Theme) -> Rgb {
 }
 
 /// Tecla y lo que hace.
-type Hint = (&'static str, &'static str);
+type Keys = (&'static str, &'static str);
 
 /// Dibuja una tecla en su recuadro, centrada en `mid`; devuelve el ancho.
 pub fn keycap(r: &mut Renderer, key: &str, x: f32, mid: f32, theme: &Theme, scale: f32) -> f32 {
@@ -403,7 +548,7 @@ pub fn keycap(r: &mut Renderer, key: &str, x: f32, mid: f32, theme: &Theme, scal
     w
 }
 
-fn hints_width(r: &mut Renderer, hints: &[Hint], scale: f32) -> f32 {
+fn hints_width(r: &mut Renderer, hints: &[Keys], scale: f32) -> f32 {
     hints
         .iter()
         .map(|(key, what)| r.measure(key, Face::Small) + r.measure(what, Face::Small) + 30.0 * scale)
@@ -411,7 +556,7 @@ fn hints_width(r: &mut Renderer, hints: &[Hint], scale: f32) -> f32 {
 }
 
 /// Teclas disponibles, alineadas por la derecha.
-fn hints(r: &mut Renderer, hints: &[Hint], right: f32, mid: f32, theme: &Theme, scale: f32) {
+fn hints(r: &mut Renderer, hints: &[Keys], right: f32, mid: f32, theme: &Theme, scale: f32) {
     let mut x = right - hints_width(r, hints, scale) + 14.0 * scale;
     let ty = (mid - r.line_height(Face::Small) / 2.0).round();
     for (key, what) in hints {
@@ -445,11 +590,11 @@ pub fn panel(r: &mut Renderer, panel: &Panel, preedit: &str, theme: &Theme, scal
         lines.extend(all.into_iter().skip(from).take(max_lines).map(|l| (l, face, color)));
     };
     const TOP: Skip = Skip::Lines(0);
-    const CLOSE: Hint = ("esc", "cerrar");
-    const COPY: Hint = ("⌘C", "copiar");
+    const CLOSE: Keys = ("esc", "cerrar");
+    const COPY: Keys = ("⌘C", "copiar");
 
     let mut writing = false;
-    let (title, keys): (&str, &[Hint]) = match panel {
+    let (title, keys): (&str, &[Keys]) = match panel {
         Panel::Input(text) => {
             writing = !text.is_empty() || !preedit.is_empty();
             if writing {
@@ -546,7 +691,7 @@ pub fn search_bar(r: &mut Renderer, pane: Rect, s: &Search, preedit: &str, theme
 
     let mid = y + h / 2.0;
     let ty = (mid - line / 2.0).round();
-    let keys: &[Hint] = &[("↑↓", "saltar"), ("esc", "cerrar")];
+    let keys: &[Keys] = &[("↑↓", "saltar"), ("esc", "cerrar")];
     let mut side = if s.found { hints_width(r, keys, scale) } else { r.measure("Sin resultados", Face::Small) };
     if w - side < 160.0 * scale {
         side = 0.0;

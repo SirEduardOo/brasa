@@ -42,6 +42,19 @@ impl Command {
     }
 }
 
+/// Lo que zsh cuenta de la línea de órdenes, para las sugerencias.
+#[derive(Debug, PartialEq)]
+pub enum Shell {
+    /// Lo escrito, con el cursor al final. Vacía al empezar un prompt.
+    Line(String),
+    /// Se está haciendo otra cosa: mover el cursor, buscar con Ctrl+R…
+    Busy,
+    /// Se lanzó este comando.
+    Run(String),
+    /// Archivo del historial.
+    History(String),
+}
+
 /// Comandos de un panel, del más antiguo al más reciente.
 pub struct Log {
     /// Impide que la salida de un programa se haga pasar por el prompt.
@@ -55,6 +68,21 @@ impl Log {
     pub fn new() -> Self {
         let key = format!("{:016x}", RandomState::new().build_hasher().finish());
         Self { key, revision: 0, commands: VecDeque::new() }
+    }
+
+    /// Aviso sobre la línea de órdenes, si lo es.
+    pub fn shell(&self, text: &str) -> Option<Shell> {
+        let rest = text.strip_prefix(self.key.as_str())?.strip_prefix(' ')?;
+        let (kind, value) = rest.split_once(' ').unwrap_or((rest, ""));
+        // El valor puede acabar en espacios: «\x1f» marca dónde termina.
+        let value = value.rsplit_once('\x1f').map(|v| v.0.to_string());
+        Some(match (kind, value) {
+            ("linea", Some(v)) => Shell::Line(v),
+            ("orden", Some(v)) => Shell::Run(v),
+            ("historial", Some(v)) => Shell::History(v),
+            ("nada", _) => Shell::Busy,
+            _ => return None,
+        })
     }
 
     /// Atiende un aviso del prompt. `false` si el texto no es para Brasa.
@@ -288,6 +316,18 @@ mod tests {
     fn output(t: &Term<VoidListener>, id: u64, breaks: usize) -> String {
         let b = all(t, KEY).into_iter().find(|b| b.id == id).unwrap();
         text(t, output_start(t, &b, &command(breaks)), &b)
+    }
+
+    #[test]
+    fn shell_notices_keep_spaces_and_need_the_key() {
+        let log = Log::new();
+        let say = |t: &str| log.shell(&format!("{} {t}", log.key));
+        assert_eq!(say("linea cd \x1f  "), Some(Shell::Line("cd ".into())));
+        assert_eq!(say("linea \x1f "), Some(Shell::Line(String::new())));
+        assert_eq!(say("orden a\nb\x1f"), Some(Shell::Run("a\nb".into())));
+        assert_eq!(say("nada  "), Some(Shell::Busy));
+        assert_eq!(say("inicio 3 0"), None);
+        assert_eq!(log.shell("otra linea cd\x1f"), None);
     }
 
     #[test]

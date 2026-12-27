@@ -42,6 +42,11 @@ pub fn compose(text: &str) -> String {
     NSString::from_str(text).precomposedStringWithCanonicalMapping().to_string()
 }
 
+/// Lo contrario: cada acento detrás de su letra.
+pub fn decompose(text: &str) -> String {
+    NSString::from_str(text).decomposedStringWithCanonicalMapping().to_string()
+}
+
 /// Centra los botones de cerrar, minimizar y ampliar en una barra de `bar`
 /// puntos. macOS los recoloca a menudo, así que se llama en cada dibujado.
 pub fn center_buttons(window: &Window, bar: f32) {

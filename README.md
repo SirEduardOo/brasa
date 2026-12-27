@@ -18,6 +18,9 @@ cargo test                   # pruebas
 | ⌘I | Pedir un comando a la IA |
 | ⌘E | Explicar la selección, el bloque elegido o el último error |
 | ⌘↑ / ⌘↓ | Ir al comando anterior / siguiente (⌘C copia su salida, esc lo suelta) |
+| →, ⌘→ o ⌃E | Aceptar la sugerencia en gris (⌥→ solo una palabra) |
+| Tab | Completar una carpeta o archivo; con lo demás completa zsh |
+| ↑↓, ↵ y esc | Elegir en la lista de carpetas, insertar y cerrarla |
 | ⌘F | Buscar en la pantalla y el historial (↑↓, ↵ o ⌘G para saltar) |
 | ⌘T / ⌘W | Nueva pestaña / cerrar panel |
 | ⌘D / ⇧⌘D | Dividir a la derecha / hacia abajo |
@@ -53,6 +56,19 @@ Dependen del prompt de Brasa: con uno propio, en otra shell o con
 `prompt = false`, la terminal funciona igual pero sin bloques. Lo que se ejecuta
 dentro de `ssh` o `tmux` cuenta como un solo comando.
 
+## Sugerencias
+
+Mientras escribes, Brasa muestra en gris cómo sigue el comando según tu
+historial, con preferencia por lo que lanzaste en esa misma carpeta. Tras `cd`
+aparece además la lista de carpetas: basta con parte del nombre, sin acentos ni
+mayúsculas, y también salen las que ya visitaste en otros sitios. Con otros
+comandos la lista se abre con Tab.
+
+Nada se ejecuta solo y nada sale de tu Mac. Las carpetas visitadas se guardan en
+`~/Library/Application Support/Brasa/carpetas`; el historial es el de zsh. Se
+desactivan con `suggestions = false`, y necesitan zsh con `prompt = true`,
+aunque el prompt sea el tuyo. No funcionan dentro de `ssh`.
+
 ## Asistente
 
 Usa el programa `claude` (Claude Code) con tu sesión, sin herramientas ni acceso
@@ -74,6 +90,7 @@ varias líneas solo se pueden copiar.
 | `src/app.rs` | Ventana, pestañas, atajos y ratón |
 | `src/pane.rs` | Shell, PTY y estado de cada panel |
 | `src/render.rs` | Letras, formas y atlas de glifos |
+| `src/suggest.rs` | Sugerencias del historial y lista de carpetas |
 | `src/shape.rs` | Letras de otras escrituras y acentos sueltos, con CoreText |
 | `src/gpu.rs`, `src/shader.metal` | Dibujado directo con Metal |
 | `src/blocks.rs`, `assets/zshenv.zsh` | Bloques por comando y prompt de zsh |

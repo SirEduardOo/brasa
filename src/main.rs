@@ -13,6 +13,7 @@ mod procs;
 mod render;
 mod search;
 mod shape;
+mod suggest;
 mod view;
 
 use objc2_foundation::{NSUserDefaults, ns_string};

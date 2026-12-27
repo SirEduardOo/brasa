@@ -41,6 +41,7 @@ pub struct Config {
     pub option_as_alt: bool,
     pub confirm_close: bool,
     pub prompt: bool,
+    pub suggestions: bool,
     pub ai: Ai,
     #[serde(deserialize_with = "light")]
     pub light: Theme,
@@ -94,6 +95,7 @@ impl Default for Config {
             option_as_alt: false,
             confirm_close: true,
             prompt: true,
+            suggestions: true,
             ai: Ai::default(),
             light: Theme::light(),
             dark: Theme::dark(),

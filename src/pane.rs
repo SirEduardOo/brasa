@@ -25,6 +25,7 @@ use crate::config::Config;
 use crate::layout::{PaneId, Rect};
 use crate::macos;
 use crate::procs::{self, Session};
+use crate::suggest::Hint;
 
 #[derive(Clone)]
 pub struct Listener {
@@ -40,10 +41,15 @@ impl EventListener for Listener {
         if matches!(event, Event::Wakeup) && self.pending.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Event::ClipboardStore(_, text) = &event
-            && lock(&self.log).notice(text)
-        {
-            return;
+        if let Event::ClipboardStore(_, text) = &event {
+            let mut log = lock(&self.log);
+            if let Some(shell) = log.shell(text) {
+                let _ = self.proxy.send_event(UserEvent::Shell(self.id, shell));
+                return;
+            }
+            if log.notice(text) {
+                return;
+            }
         }
         let _ = self.proxy.send_event(UserEvent::Term(self.id, event));
     }
@@ -86,6 +92,7 @@ pub struct Pane {
     /// Último resultado de `blocks::visible`.
     pub anchor: Cell<Option<Anchor>>,
     folder: RefCell<Option<(Instant, String)>>,
+    pub hint: Hint,
 }
 
 /// Cada cuánto se vuelve a preguntar al sistema por la carpeta actual.
@@ -164,6 +171,7 @@ impl Pane {
             log,
             anchor: Cell::new(None),
             folder: RefCell::new(folder),
+            hint: Hint::default(),
         })
     }
 
