@@ -1,0 +1,30 @@
+# Configuración de Brasa. Guarda y vuelve a la ventana: se aplica sola.
+# (scrollback, shell y opacity solo afectan a paneles o ventanas nuevos.)
+
+font = "Menlo"
+font_size = 13
+padding = 10
+opacity = 1.0          # 0.2 a 1.0
+scrollback = 5000      # líneas de historial por panel; más líneas = más memoria
+# shell = "/bin/zsh"   # por defecto, tu shell de inicio de sesión
+
+# false: Option sirve para escribir @ # [ ] { } en teclado español.
+# true:  Option actúa como Meta (Emacs, readline).
+option_as_alt = false
+
+# Pide confirmación al cerrar un panel o salir con un programa en ejecución.
+confirm_close = true
+
+[ai]
+model = "opus"         # "haiku" responde más rápido
+effort = "low"
+# claude_path = "/ruta/a/claude"
+
+[theme]
+background = "#191614"
+foreground = "#e6ddd3"
+accent     = "#f2784b"
+selection  = "#4a3a31"
+#          negro      rojo       verde      amarillo   azul       magenta    cian       blanco
+normal = ["#2a2522", "#e5604d", "#9dbb6b", "#e3b25b", "#7fa6c9", "#c58ab0", "#7db8a8", "#d8cec3"]
+bright = ["#75695f", "#ff8068", "#b7d684", "#f7cb78", "#9dc3e6", "#dfa6cb", "#9ad4c4", "#faf3ea"]

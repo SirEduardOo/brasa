@@ -1,0 +1,27 @@
+[package]
+name = "brasa"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = "0.26"
+arboard = "3.7.0"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+crossfont = "0.9.0"
+libc = "0.2.192"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSUserDefaults", "NSString"] }
+pollster = "1.0.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+unicode-width = "0.2.3"
+wgpu = { version = "31.0.1", default-features = false, features = ["metal", "wgsl"] }
+winit = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
