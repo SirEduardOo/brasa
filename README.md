@@ -16,7 +16,8 @@ cargo test                   # pruebas
 | Atajo | Acción |
 |---|---|
 | ⌘I | Pedir un comando a la IA |
-| ⌘E | Explicar la selección o, si no hay, el texto visible |
+| ⌘E | Explicar la selección, el bloque elegido o el último error |
+| ⌘↑ / ⌘↓ | Ir al comando anterior / siguiente (⌘C copia su salida, esc lo suelta) |
 | ⌘F | Buscar en la pantalla y el historial (↑↓, ↵ o ⌘G para saltar) |
 | ⌘T / ⌘W | Nueva pestaña / cerrar panel |
 | ⌘D / ⇧⌘D | Dividir a la derecha / hacia abajo |
@@ -35,13 +36,32 @@ cargo test                   # pruebas
 `~/.config/brasa/config.toml`. Se crea al pulsar ⌘, y se aplica al volver a la
 ventana. Las opciones están comentadas en `config.default.toml`.
 
+El aspecto es claro u oscuro según el sistema; `appearance` lo fija y las
+secciones `[light]` y `[dark]` cambian los colores de cada uno.
+
+En zsh, Brasa pone su propio prompt (carpeta, rama de git y `❯`) solo si sigues
+usando el de fábrica de macOS. No modifica tus archivos: carga `assets/zshenv.zsh` desde `~/Library/Application Support/Brasa`.
+Para desactivarlo: `prompt = false`.
+
+## Bloques
+
+Cada comando forma un bloque con su salida. A la derecha aparecen el tiempo que
+tardó y, si falló, el motivo y un botón para explicarlo. Al pasar el ratón por
+un bloque se puede copiar su salida.
+
+Dependen del prompt de Brasa: con uno propio, en otra shell o con
+`prompt = false`, la terminal funciona igual pero sin bloques. Lo que se ejecuta
+dentro de `ssh` o `tmux` cuenta como un solo comando.
+
 ## Asistente
 
 Usa el programa `claude` (Claude Code) con tu sesión, sin herramientas ni acceso
 a archivos. Lo que se envía:
 
 - **⌘I**: tu petición y la ruta de la carpeta actual.
-- **⌘E**: la selección o el texto visible del panel (hasta 12 000 caracteres).
+- **⌘E** y **Explicar error**: la selección o, si no hay, un comando con su
+  salida y su código (el elegido o el último, si falló); si no, el texto visible.
+  Son 12 000 caracteres como máximo.
   Revisa que no haya contraseñas o claves a la vista antes de usarlo.
 
 El comando propuesto se inserta en la línea sin pulsar Intro. Los que ocupan
@@ -54,11 +74,13 @@ varias líneas solo se pueden copiar.
 | `src/app.rs` | Ventana, pestañas, atajos y ratón |
 | `src/pane.rs` | Shell, PTY y estado de cada panel |
 | `src/render.rs`, `src/shader.wgsl` | Dibujado en GPU y atlas de glifos |
+| `src/blocks.rs`, `assets/zshenv.zsh` | Bloques por comando y prompt de zsh |
 | `src/view.rs` | Qué se pinta: paneles, cursor y asistente |
 | `src/layout.rs` | Árbol de paneles divididos |
 | `src/keys.rs` | Traducción del teclado |
 | `src/search.rs` | Búsqueda |
 | `src/procs.rs` | Programas en ejecución y aviso al cerrar |
+| `src/macos.rs` | Botones de la ventana |
 | `src/ai.rs` | Asistente |
 | `src/config.rs` | Configuración |
 

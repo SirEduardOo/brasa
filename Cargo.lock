@@ -211,6 +211,7 @@ dependencies = [
  "alacritty_terminal",
  "arboard",
  "bytemuck",
+ "core-text",
  "crossfont",
  "libc",
  "objc2 0.6.5",

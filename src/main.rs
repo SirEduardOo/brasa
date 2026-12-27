@@ -2,9 +2,11 @@
 
 mod ai;
 mod app;
+mod blocks;
 mod config;
 mod keys;
 mod layout;
+mod macos;
 mod pane;
 mod procs;
 mod render;
@@ -18,6 +20,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let defaults = NSUserDefaults::standardUserDefaults();
     // Sin esto macOS muestra el menú de acentos en vez de repetir la tecla.
     defaults.setBool_forKey(false, ns_string!("ApplePressAndHoldEnabled"));
+    // Letra con su grosor real, sin el refuerzo que macOS le añade.
+    defaults.setInteger_forKey(0, ns_string!("AppleFontSmoothing"));
 
     alacritty_terminal::tty::setup_env();
     // SAFETY: todavía no existe ningún otro hilo que lea el entorno.
